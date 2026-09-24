@@ -1,0 +1,10 @@
+node_modules
+dist
+.env*
+deploy/local/.env*
+deploy/local/certs
+_bmad
+_bmad-output
+.agents
+.codex
+.git

@@ -1,0 +1,40 @@
+{
+  "name": "assetflow-register",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.21.0 <25"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "npm run test:unit && npm run test:ui",
+    "test:unit": "node --test src/lib/lifecycle.test.js src/lib/api.test.js src/lib/safe-draft.test.js",
+    "test:ui": "vitest run --config vitest.config.js",
+    "start": "node server/app/index.js",
+    "test:server": "node --test server/tests/administration.test.js server/tests/identity.test.js server/tests/provisioning.test.js server/tests/recovery.test.js server/tests/request-edges.test.js",
+    "test:integration": "node --test --test-concurrency=1 server/tests/isolation.integration.test.js",
+    "test:keycloak": "node server/tests/keycloak.smoke.js",
+    "configure:local-identity": "node server/platform/configure-local-identity.js",
+    "recover:local": "node server/platform/recover-local.js"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "4.3.4",
+    "express": "5.1.0",
+    "lucide-react": "0.468.0",
+    "openid-client": "6.8.1",
+    "pg": "8.16.3",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "vite": "5.4.10"
+  },
+  "devDependencies": {
+    "@testing-library/dom": "^10.4.1",
+    "@testing-library/react": "^16.3.0",
+    "jose": "6.1.0",
+    "jsdom": "^26.1.0",
+    "vitest": "^2.1.9"
+  }
+}

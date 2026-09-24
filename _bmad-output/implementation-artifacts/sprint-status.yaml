@@ -1,0 +1,83 @@
+﻿# Sprint status for Asset Register Project
+# Readiness: CONCERNS; see _bmad-output/planning-artifacts/implementation-readiness.md
+# Generated manually using the bmad-sprint-planning template because Python is unavailable.
+generated: 09-14-2026 22:11
+last_updated: 09-23-2026
+project: Asset Register Project
+project_key: NOKEY
+tracking_system: file-system
+story_location: "_bmad-output/implementation-artifacts"
+
+development_status:
+  epic-1: in-progress
+  1-1-create-an-isolated-company-instance: review
+  1-2-sign-in-and-resume-a-permitted-task: review
+  1-3-recover-access-without-losing-company-administration: review
+  1-4-invite-and-manage-company-members: review
+  1-5-configure-company-roles-and-permissions: backlog
+  1-6-inspect-company-activity: backlog
+  1-7-run-a-company-workspace-on-a-local-server: backlog
+  1-8-run-a-company-workspace-on-aws: backlog
+  1-9-run-a-company-workspace-on-azure: backlog
+  1-10-restore-one-company-without-crossing-into-another: backlog
+  epic-1-retrospective: optional
+
+  epic-2: backlog
+  2-1-manage-suppliers-and-their-contacts: backlog
+  2-2-manage-departments-and-locations: backlog
+  2-3-record-and-find-company-assets: backlog
+  2-4-edit-retire-or-delete-an-asset-safely: backlog
+  2-5-maintain-the-employee-directory: backlog
+  2-6-assign-and-return-an-asset: backlog
+  2-7-open-and-complete-asset-maintenance: backlog
+  2-8-monitor-linked-asset-warranties: backlog
+  2-9-preserve-lifecycle-records-during-service-migration: backlog
+  epic-2-retrospective: optional
+
+  epic-3: backlog
+  3-1-configure-an-approval-path: backlog
+  3-2-submit-and-track-my-asset-requests: backlog
+  3-3-decide-the-current-approval-task: backlog
+  3-4-rebase-pending-requests-after-a-workflow-edit: backlog
+  3-5-reassign-a-blocked-approval-task: backlog
+  3-6-reserve-an-approved-asset-for-handover: backlog
+  3-7-confirm-or-dispute-receipt: backlog
+  epic-3-retrospective: optional
+
+  epic-4: backlog
+  4-1-plan-an-employee-s-onboarding-assets: backlog
+  4-2-provision-and-confirm-an-onboarding-item: backlog
+  4-3-account-for-departing-employee-assets: backlog
+  4-4-revoke-access-and-close-offboarding: backlog
+  epic-4-retrospective: optional
+
+  epic-5: backlog
+  5-1-create-and-manage-a-supplier-purchase-order: backlog
+  5-2-receive-assets-against-a-purchase-order: backlog
+  epic-5-retrospective: optional
+
+  epic-6: backlog
+  6-1-see-live-linked-operational-counts: backlog
+  6-2-inspect-inventory-charts-and-recent-work: backlog
+  6-3-explore-department-and-supplier-reports: backlog
+  epic-6-retrospective: optional
+
+  epic-7: backlog
+  7-1-export-permitted-company-datasets-to-csv: backlog
+  7-2-download-import-templates: backlog
+  7-3-preview-csv-and-excel-rows-without-writing: backlog
+  7-4-resolve-existing-record-import-conflicts: backlog
+  7-5-import-valid-rows-and-retry-failures-safely: backlog
+  epic-7-retrospective: optional
+
+  epic-8: backlog
+  8-1-review-and-control-company-connectors: backlog
+  8-2-connect-company-entra-or-oidc-sign-in: backlog
+  8-3-sync-read-only-intune-device-observations: backlog
+  8-4-sync-read-only-jamf-device-observations: backlog
+  8-5-reconcile-external-device-observations: backlog
+  8-6-offer-opt-in-read-only-mcp-access: backlog
+  epic-8-retrospective: optional
+
+action_items: []
+

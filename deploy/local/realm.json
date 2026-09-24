@@ -1,0 +1,29 @@
+{
+ "realm":"assetflow", "enabled":true, "sslRequired":"all", "registrationAllowed":false,
+ "resetPasswordAllowed":false, "rememberMe":false, "bruteForceProtected":true,
+ "loginWithEmailAllowed":false, "duplicateEmailsAllowed":false,
+ "accessTokenLifespan":300, "ssoSessionIdleTimeout":1800, "ssoSessionMaxLifespan":3600,
+ "passwordPolicy":"length(14) and notUsername(undefined)",
+ "attributes":{"userProfileEnabled":"true"},
+ "clients":[{
+  "clientId":"assetflow", "enabled":true, "protocol":"openid-connect",
+  "publicClient":false, "secret":"${OIDC_CLIENT_SECRET}",
+  "standardFlowEnabled":true, "directAccessGrantsEnabled":false,
+  "redirectUris":["https://localhost:3443/api/v1/identity/callback"],
+  "webOrigins":["https://localhost:3443"],
+  "attributes":{"pkce.code.challenge.method":"S256"},
+  "protocolMappers":[{
+   "name":"Installer approval", "protocol":"openid-connect", "protocolMapper":"oidc-usermodel-attribute-mapper",
+   "config":{"user.attribute":"local_approved","claim.name":"local_approved","jsonType.label":"boolean","id.token.claim":"true","access.token.claim":"false","userinfo.token.claim":"false"}
+ }]
+ },{
+  "clientId":"assetflow-recovery", "enabled":true, "protocol":"openid-connect",
+  "publicClient":false, "secret":"${OIDC_RECOVERY_CLIENT_SECRET}",
+  "standardFlowEnabled":false, "directAccessGrantsEnabled":false, "serviceAccountsEnabled":true
+ }],
+ "users":[{
+  "username":"service-account-assetflow-recovery", "enabled":true,
+  "serviceAccountClientId":"assetflow-recovery",
+  "clientRoles":{"realm-management":["view-users","manage-users"]}
+ }]
+}

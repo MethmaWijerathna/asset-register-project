@@ -1,0 +1,18 @@
+# Technology and deployment reality check
+
+**Verdict: Pass with implementation follow-ups.** The named versions are real and available as of 2026-09-13. PostgreSQL 17.11 is supported on both cited managed-cloud options, and multiple Company databases can share a PostgreSQL server. The local/cloud split is feasible as an architecture, provided the identity implementations are chosen and tested before authentication work.
+
+## Findings
+
+1. **Medium — runtime target is not yet reproducible.** The spine pins Node.js 24.21.0 LTS, released 2026-09-09, but this workspace currently runs `v20.14.0`, and `package.json` has no `engines` or deployment image pin. Node 20 is already end-of-life. Before API/build implementation, pin the runtime in development and deployment, update CI, and run the existing Vite build/test on Node 24. This is an implementation gate, not a reason to change the chosen architecture. Sources: [Node release listing](https://nodejs.org/en/blog/release), [Node release schedule](https://nodejs.org/en/about/previous-releases), [Vite 5 compatibility](https://v5.vite.dev/guide/), repository `package.json` and `node --version`.
+
+2. **Low — PostgreSQL exact minor pin needs an update policy.** PostgreSQL 17.11 was released 2026-08-13 and is available on RDS and Azure Flexible Server. Azure automatically applies preferred minor versions during maintenance, so the stack's `17.11` should be read as the validated baseline, with compatible security minor upgrades allowed after migration/restore checks, rather than a perpetual exact cloud pin. Sources: [PostgreSQL 17.11 release](https://www.postgresql.org/docs/17/release-17-11.html), [RDS release history](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/doc-history.html), [Azure supported versions](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/concepts-supported-versions), [Azure version policy](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/concepts-version-policy).
+
+3. **Low — offline identity remains a necessary deployment proof.** The spine correctly defers the local identity implementation, while committing to offline local sign-in. Before auth stories close, prove sign-in, session renewal, recovery, and an authorized admin path with the network disconnected. A hosted cloud identity provider cannot supply that local guarantee. This is a testable dependency, not an invalid technology claim.
+
+## Claims verified
+
+- React `18.3.1` and Vite `5.4.10` match repository `package.json` and lockfile; Vite 5 documents Node 18+/20+ compatibility. [Vite 5 guide](https://v5.vite.dev/guide/).
+- Node `24.21.0` is an LTS release published before the spine date; Node 20 is EOL. [Node releases](https://nodejs.org/en/blog/release), [Node schedule](https://nodejs.org/en/about/previous-releases).
+- PostgreSQL `17.11` is a supported release available on both RDS and Azure Flexible Server. [PostgreSQL release](https://www.postgresql.org/docs/17/release-17-11.html), [RDS history](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/doc-history.html), [Azure versions](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/concepts-supported-versions).
+- Pooling separate Company databases on one managed server is supported; per-database logical backup is possible, and the spine correctly distinguishes it from server-level recovery. [RDS DB instances](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Overview.DBInstance.html), [Azure server concepts](https://learn.microsoft.com/en-us/azure/postgresql/configure-maintain/concepts-servers), [PostgreSQL pg_dump](https://www.postgresql.org/docs/17/app-pgdump.html).
