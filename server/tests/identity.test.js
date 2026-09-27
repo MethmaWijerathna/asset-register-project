@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { continuationPath,createIdentity,verifiedIdentity } from '../app/identity.js';
 import { Sessions,sameSecret } from '../app/session.js';
 import { hasRoutingOverride } from '../app/instance-context.js';
-import { authorizeDestination,permittedDestinations,resolveSignInDestination,safeLanding } from '../app/authorization.js';
+import { authorizeDestination,permittedDestinations,requireOwnedOrAssigned,resolveSignInDestination,safeLanding } from '../app/authorization.js';
 import { instanceContext } from '../app/instance-context.js';
 import { oidcFixture } from './oidc-fixture.js';
 test('only installer-approved identities are verified; email and provider roles do not authorize',()=>{
@@ -49,6 +49,18 @@ test('server-owned role grants filter navigation and choose a safe landing',()=>
  assert.equal(safeLanding(employee).path,'/workspace/my-requests');
  assert.equal(authorizeDestination(admin,'/workspace/administration').current.key,'administration');
  assert.throws(()=>authorizeDestination(employee,'/workspace/administration'),error=>error.code==='ACCESS_DENIED'&&error.fields.safeLanding==='/workspace/my-requests');
+ assert.throws(()=>authorizeDestination({role:'company_admin',grants:['requests:own']},'/workspace/administration'),error=>error.code==='ACCESS_DENIED'&&error.status===403);
+ assert.equal(authorizeDestination({role:'employee',grants:['workspace:view','company:admin']},'/workspace/administration').current.key,'administration');
+ assert.equal(safeLanding({grants:['company:admin']}).path,'/workspace/administration');
+ assert.throws(()=>requireOwnedOrAssigned(undefined,{owner_id:'member'}),error=>error.code==='ACCESS_DENIED'&&error.status===403);
+});
+test('the same session loses direct administration access on its next request after grant revocation',async()=>{
+ const instance={id:'company',state:'active'},identity={issuer:'hosted',subject:'member',roles:['provider-admin']},statements=[];
+ const pool={query:async(sql,params)=>{statements.push({sql:String(sql),params});return String(sql).startsWith('SELECT * FROM instances')?{rows:[instance]}:{rows:[]};}};
+ let grants=['workspace:view','requests:own','company:admin'];const databases={migrate:async()=>{},withRuntime:async(_instance,run)=>run({query:async()=>({rows:[{id:'member',role:'company_admin',active:true,verified:true,grants}]})})};
+ assert.equal(await resolveSignInDestination(pool,databases,identity,'/workspace/administration','hosted'),'/workspace/administration');
+ grants=['requests:own'];assert.equal(await resolveSignInDestination(pool,databases,identity,'/workspace/administration','hosted'),'/workspace/my-requests?access=denied');
+ const denial=statements.find(item=>item.sql.startsWith('INSERT INTO audit')&&item.params?.[3]==='destination.resume');assert.ok(denial);assert.equal(JSON.stringify(denial).includes('administration record'),false);
 });
 test('hosted sign-in requires an active Company member and resumes the server-approved destination',async()=>{
  const instance={id:'company-id',state:'active'},identity={issuer:'hosted',subject:'member'};

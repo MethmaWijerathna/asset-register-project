@@ -6,8 +6,8 @@ import InvitationAcceptance from './invitation-acceptance';
 import ProductEntry from '../App';
 
 const members={members:[
- {id:'admin',display_name:'Asha Admin',email:'asha@example.test',role:'company_admin',active:true,verified:true,recovery_enabled:true,version:2},
- {id:'employee',display_name:'Eli Employee',email:'eli@example.test',role:'employee',active:true,verified:true,recovery_enabled:false,version:4}
+ {id:'admin',display_name:'Asha Admin',email:'asha@example.test',role:'company_admin',role_names:['Company admin','Finance'],active:true,verified:true,recovery_enabled:true,version:2},
+ {id:'employee',display_name:'Eli Employee',email:'eli@example.test',role:'employee',role_names:['Employee','Asset steward'],active:true,verified:true,recovery_enabled:false,version:4}
 ],invitations:[]};
 
 beforeEach(()=>{history.replaceState({},'', '/');sessionStorage.clear();localStorage.clear();Object.defineProperty(globalThis,'matchMedia',{configurable:true,value:vi.fn(()=>({matches:false,addEventListener:vi.fn(),removeEventListener:vi.fn()}))});});
@@ -18,6 +18,7 @@ describe('AdministrationMembers',()=>{
   const clipboard=vi.fn();Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:clipboard}});
   let reads=0;const apiClient=vi.fn(async(path,options)=>{if(path==='/administration/members'){reads++;return members;}if(path==='/administration/invitations')return {companyName:'Example Company',displayName:options.body.displayName,email:options.body.email,expiresAt:'2026-09-30T00:00:00Z',acceptanceLink:'https://app.test/accept?token=once'};throw new Error(path);});
   render(<AdministrationMembers apiClient={apiClient}/>);expect(await screen.findByText('Eli Employee')).toBeTruthy();
+  expect(screen.getByText(/Employee, Asset steward/)).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Name'),{target:{value:'New Colleague'}});fireEvent.change(screen.getByLabelText('Verified work email'),{target:{value:'new@example.test'}});fireEvent.click(screen.getByRole('button',{name:'Create invitation'}));
   const link=await screen.findByLabelText('Acceptance link');expect(link.value).toContain('token=once');expect(screen.getByRole('status').textContent).toMatch(/will not be shown again/i);
  fireEvent.click(screen.getByRole('button',{name:'Copy link'}));await waitFor(()=>expect(clipboard).toHaveBeenCalledWith(link.value));

@@ -14,7 +14,11 @@ export async function instanceContext(pool,databases,identity) {
  const instance=await binding(pool,identity);
  if(!instance||instance.state!=='active') throw new ApiError('WORKSPACE_NOT_READY',409);
  await databases.migrate(instance);
- const member=await databases.withRuntime(instance,async db=>(await db.query('SELECT id,role FROM members WHERE issuer=$1 AND subject=$2 AND active AND verified',[identity.issuer,identity.subject])).rows[0]);
+ const member=await databases.withRuntime(instance,async db=>(await db.query(`SELECT id,role,active,verified,recovery_enabled,grants FROM (
+   SELECT m.id,m.role,m.active,m.verified,m.recovery_enabled,m.issuer,m.subject,
+   COALESCE(array_agg(DISTINCT rp.permission_key) FILTER (WHERE rp.permission_key IS NOT NULL),'{}') AS grants
+   FROM members m LEFT JOIN member_roles mr ON mr.member_id=m.id LEFT JOIN role_permissions rp ON rp.role_id=mr.role_id GROUP BY m.id
+  ) member_access WHERE issuer=$1 AND subject=$2 AND active AND verified`,[identity.issuer,identity.subject])).rows[0]);
  if(!member) {
   await pool.query('DELETE FROM sessions WHERE issuer=$1 AND subject=$2',[identity.issuer,identity.subject]);
   await audit(pool,identity,instance.id,'workspace.access','denied');

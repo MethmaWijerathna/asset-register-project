@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {acceptInvitation,assertAdministrationContinuity,changeMemberAccess,deactivateMember,issueInvitation,prepareInvitation} from '../app/administration.js';
+import {acceptInvitation,assertAdministrationContinuity,changeMemberAccess,createCustomRole,deactivateMember,issueInvitation,prepareInvitation,replaceMemberRoles,replaceRoleGrants} from '../app/administration.js';
 
 const admin=(overrides={})=>({id:'admin',role:'company_admin',active:true,verified:true,recovery_enabled:true,...overrides});
 
@@ -36,6 +36,58 @@ test('owner command rejects untyped booleans and unknown roles before continuity
  await assert.rejects(changeMemberAccess(db,{actorId:'admin',targetId:'admin',changes:{role:'owner'}}),{code:'INVALID_FIELDS'});
  await assert.rejects(changeMemberAccess(db,{actorId:'admin',targetId:'admin',changes:{}}),{code:'INVALID_FIELDS'});
  assert.deepEqual(queries,[]);
+});
+
+test('custom roles validate the permission catalog and commit grants with an atomic audit',async()=>{
+ const events=[],role={id:'generated',key:null,name:'Requester',built_in:false,version:1};
+ const db={query:async(sql,params=[])=>{sql=String(sql);events.push({sql,params});if(sql.startsWith('SELECT key FROM permissions'))return {rows:[{key:'requests:own'}]};if(sql.startsWith('SELECT 1 FROM roles'))return {rows:[],rowCount:0};if(sql.startsWith('INSERT INTO roles'))return {rows:[role]};return {rows:[],rowCount:0};}};
+ const result=await createCustomRole(db,{actorId:'admin',name:'  Requester  ',grants:['requests:own']});assert.equal(result.name,'Requester');assert.deepEqual(result.grants,['requests:own']);assert.ok(events.some(item=>item.sql.startsWith('INSERT INTO role_permissions')));assert.ok(events.some(item=>item.sql.includes("'administration.role-created'")));assert.ok(events.some(item=>item.sql==='COMMIT'));
+ await assert.rejects(createCustomRole(db,{actorId:'admin',name:'Unknown',grants:['unknown:grant']}),{code:'INVALID_FIELDS'});const denied=events.find(item=>item.sql.startsWith('INSERT INTO audit')&&item.params?.[3]==='denied');assert.equal(denied.params[4],'INVALID_FIELDS');assert.equal(events.filter(item=>item.sql==='BEGIN').length,1);
+});
+
+test('role grant replacement rolls back and sanitizes the audit when it would remove the final effective admin',async()=>{
+ const roleId='10000000-0000-4000-8000-000000000005',events=[];let snapshots=0;
+ const db={query:async(sql,params=[])=>{sql=String(sql);events.push({sql,params});if(sql.startsWith('SELECT key FROM permissions'))return {rows:[{key:'company:admin'}]};if(sql.startsWith('SELECT id,key,name'))return {rows:[{id:roleId,key:'company_admin',name:'Company admin',built_in:true,version:2}]};if(sql.startsWith('SELECT permission_key'))return {rows:[{permission_key:'company:admin'}]};if(sql.startsWith('SELECT m.id,m.active'))return {rows:[{id:'admin',active:true,verified:true,recovery_enabled:true,grants:snapshots++?[]:['company:admin']}]};return {rows:[]};}};
+ await assert.rejects(replaceRoleGrants(db,{actorId:'admin',roleId,version:2,grants:[]}),error=>error.code==='FINAL_ADMIN_REQUIRED'&&/Keep at least one/.test(error.fields.repair));assert.ok(events.some(item=>item.sql==='ROLLBACK'));const audit=events.find(item=>item.sql.startsWith('INSERT INTO audit'));assert.equal(audit.params[3],'denied');assert.equal(audit.params[4],'FINAL_ADMIN_REQUIRED');const details=JSON.parse(audit.params[5]);assert.deepEqual(details.before.grants,['company:admin']);assert.deepEqual(details.before.effectiveGrants[0].effectiveGrants,['company:admin']);assert.deepEqual(details.proposed.grants,[]);assert.deepEqual(details.proposed.effectiveGrants[0].effectiveGrants,[]);assert.equal(events.some(item=>item.sql.startsWith('UPDATE roles')),false);assert.ok(events.findIndex(item=>item.sql==='SELECT id FROM roles ORDER BY id FOR UPDATE')<events.findIndex(item=>item.sql==='SELECT id FROM members ORDER BY id FOR UPDATE'));
+});
+
+test('role grant replacement commits versioned grants and before/after effective-grant audit context',async()=>{
+ const roleId='10000000-0000-4000-8000-000000000005',events=[];let snapshots=0;
+ const db={query:async(sql,params=[])=>{sql=String(sql);events.push({sql,params});if(sql.startsWith('SELECT key FROM permissions'))return {rows:[{key:'company:admin'},{key:'workspace:view'}]};if(sql.startsWith('SELECT id,key,name'))return {rows:[{id:roleId,version:2}]};if(sql.startsWith('SELECT permission_key'))return {rows:[{permission_key:'company:admin'}]};if(sql.startsWith('SELECT member_id'))return {rows:[{member_id:'20000000-0000-4000-8000-000000000001'}]};if(sql.startsWith('SELECT m.id,m.active'))return {rows:[{id:'admin',active:true,verified:true,recovery_enabled:true,grants:snapshots++?['company:admin','workspace:view']:['company:admin']}]};return {rows:[]};}};
+ assert.deepEqual(await replaceRoleGrants(db,{actorId:'admin',roleId,version:2,grants:['workspace:view','company:admin']}),{committed:true,version:3});assert.ok(events.some(item=>item.sql==='COMMIT'));assert.deepEqual(events.find(item=>item.sql.startsWith('UPDATE members SET version')).params,[['20000000-0000-4000-8000-000000000001']]);const audit=events.find(item=>item.sql.includes("'administration.role-grants-replaced','committed'")),details=JSON.parse(audit.params[1]);assert.deepEqual(details.before.effectiveGrants[0].effectiveGrants,['company:admin']);assert.deepEqual(details.after.effectiveGrants[0].effectiveGrants,['company:admin','workspace:view']);
+});
+
+test('duplicate names, stale role versions, and invalid grants are denied, audited, and never partially written',async()=>{
+ const roleId='10000000-0000-4000-8000-000000000005';
+ const duplicateEvents=[],duplicateDb={query:async(sql,params=[])=>{sql=String(sql);duplicateEvents.push({sql,params});if(sql.startsWith('SELECT key FROM permissions'))return {rows:[{key:'company:admin'}]};if(sql.startsWith('SELECT 1 FROM roles'))return {rows:[{one:1}],rowCount:1};return {rows:[]};}};
+ await assert.rejects(createCustomRole(duplicateDb,{actorId:'admin',name:'Company admin',grants:['company:admin']}),{code:'DUPLICATE_ROLE_NAME'});assert.ok(duplicateEvents.some(item=>item.sql==='ROLLBACK'));assert.equal(duplicateEvents.some(item=>item.sql.startsWith('INSERT INTO roles')),false);assert.ok(duplicateEvents.some(item=>item.params?.[3]==='denied'&&item.params?.[4]==='DUPLICATE_ROLE_NAME'));
+ const staleEvents=[],staleDb={query:async(sql,params=[])=>{sql=String(sql);staleEvents.push({sql,params});if(sql.startsWith('SELECT key FROM permissions'))return {rows:[{key:'company:admin'}]};if(sql.startsWith('SELECT id,key,name'))return {rows:[{id:roleId,version:3}]};if(sql.startsWith('SELECT permission_key'))return {rows:[{permission_key:'company:admin'}]};return {rows:[]};}};
+ await assert.rejects(replaceRoleGrants(staleDb,{actorId:'admin',roleId,version:2,grants:['company:admin']}),{code:'STALE_WRITE'});assert.equal(staleEvents.some(item=>item.sql.startsWith('DELETE FROM role_permissions')),false);assert.ok(staleEvents.some(item=>item.sql==='ROLLBACK'));assert.ok(staleEvents.some(item=>item.params?.[3]==='denied'&&item.params?.[4]==='STALE_WRITE'));
+ const invalidEvents=[],invalidDb={query:async(sql,params=[])=>{invalidEvents.push({sql:String(sql),params});if(String(sql).startsWith('SELECT key FROM permissions'))return {rows:[{key:'company:admin'}]};return {rows:[]};}};
+ await assert.rejects(replaceRoleGrants(invalidDb,{actorId:'admin',roleId,version:2,grants:['unvalidated-secret-like-grant']}),{code:'INVALID_FIELDS'});assert.equal(invalidEvents.some(item=>item.sql==='BEGIN'),false);assert.equal(invalidEvents.some(item=>item.sql.startsWith('DELETE FROM role_permissions')),false);const invalidAudit=invalidEvents.find(item=>item.params?.[3]==='denied'&&item.params?.[4]==='INVALID_FIELDS');assert.equal(invalidAudit.params[5].includes('unvalidated-secret-like-grant'),false);
+ await assert.rejects(createCustomRole(invalidDb,{actorId:'admin',name:'Role',grants:[],unexpected:true}),{code:'INVALID_FIELDS'});assert.ok(invalidEvents.filter(item=>item.params?.[3]==='denied'&&item.params?.[4]==='INVALID_FIELDS').length>=2);
+});
+
+function memberRoleDb({version=4,known=true,snapshot,afterGrants=['requests:own']}={}) {
+ const events=[],targetId='20000000-0000-4000-8000-000000000001',employeeId='10000000-0000-4000-8000-000000000001',adminId='10000000-0000-4000-8000-000000000005';
+ const db={query:async(sql,params=[])=>{sql=String(sql);events.push({sql,params});if(sql.startsWith('SELECT id,version FROM members'))return {rows:[{id:targetId,version}]};if(sql.startsWith('SELECT COALESCE(array_agg(DISTINCT mr.role_id)'))return {rows:[{role_ids:[adminId],grants:['company:admin']}]};if(sql.startsWith('SELECT id FROM roles WHERE id=ANY'))return {rows:known?(params[0]||[]).map(id=>({id})):[]};if(sql.startsWith('SELECT DISTINCT permission_key'))return {rows:(params[0]||[]).includes(adminId)?[{permission_key:'company:admin'}]:[{permission_key:'requests:own'}]};if(sql.startsWith('SELECT m.id,m.active'))return {rows:snapshot||[{id:'other-admin',active:true,verified:true,recovery_enabled:true,grants:['company:admin']},{id:targetId,active:true,verified:true,recovery_enabled:false,grants:afterGrants}]};if(sql.startsWith('SELECT COALESCE(array_agg(DISTINCT rp.permission_key)'))return {rows:[{grants:afterGrants}]};return {rows:[]};}};
+ return {db,events,targetId,employeeId,adminId};
+}
+
+test('member role replacement commits a versioned union with before/after audit and deterministic locks',async()=>{
+ const fixture=memberRoleDb({afterGrants:['requests:own']}),result=await replaceMemberRoles(fixture.db,{actorId:'admin',targetId:fixture.targetId,version:4,roleIds:[fixture.employeeId]});assert.deepEqual(result,{committed:true,version:5,effectiveGrants:['requests:own']});assert.ok(fixture.events.some(item=>item.sql.startsWith('DELETE FROM member_roles')));assert.ok(fixture.events.some(item=>item.sql.startsWith('UPDATE members SET version')));assert.ok(fixture.events.some(item=>item.sql==='COMMIT'));const audit=fixture.events.find(item=>item.sql.includes("'administration.member-roles-replaced','committed'")),details=JSON.parse(audit.params[2]);assert.deepEqual(details.before.effectiveGrants,['company:admin']);assert.deepEqual(details.after.effectiveGrants,['requests:own']);assert.ok(fixture.events.findIndex(item=>item.sql==='SELECT id FROM roles ORDER BY id FOR UPDATE')<fixture.events.findIndex(item=>item.sql==='SELECT id FROM members ORDER BY id FOR UPDATE'));
+});
+
+test('member role replacement denies empty, duplicate, unknown, stale, and continuity-breaking sets without partial writes',async()=>{
+ const cases=[
+  {name:'empty',args:f=>({version:4,roleIds:[]}),code:'INVALID_FIELDS'},
+  {name:'duplicate',args:f=>({version:4,roleIds:[f.employeeId,f.employeeId]}),code:'INVALID_FIELDS'},
+  {name:'unknown',fixture:{known:false},args:()=>({version:4,roleIds:['30000000-0000-4000-8000-000000000001']}),code:'INVALID_FIELDS'},
+  {name:'stale',fixture:{version:5},args:f=>({version:4,roleIds:[f.employeeId]}),code:'STALE_WRITE'},
+  {name:'continuity',fixture:{snapshot:[{id:'sole-admin',active:true,verified:true,recovery_enabled:true,grants:['requests:own']}]},args:f=>({version:4,roleIds:[f.employeeId]}),code:'FINAL_ADMIN_REQUIRED'}
+ ];
+ for(const entry of cases){const fixture=memberRoleDb(entry.fixture),args=entry.args(fixture);await assert.rejects(replaceMemberRoles(fixture.db,{actorId:'admin',targetId:fixture.targetId,...args}),{code:entry.code},entry.name);const audit=fixture.events.find(item=>item.sql.startsWith('INSERT INTO audit'));assert.equal(audit.params[3],'denied',entry.name);assert.equal(audit.params[4],entry.code,entry.name);assert.equal(fixture.events.some(item=>item.sql.startsWith('UPDATE members SET version')),false,entry.name);assert.equal(fixture.events.some(item=>item.sql.includes("'committed'")),false,entry.name);if(fixture.events.some(item=>item.sql==='BEGIN'))assert.ok(fixture.events.some(item=>item.sql==='ROLLBACK'),entry.name);}
+ const continuity=memberRoleDb({snapshot:[{id:'sole-admin',active:true,verified:true,recovery_enabled:true,grants:['requests:own']} ]});await assert.rejects(replaceMemberRoles(continuity.db,{actorId:'admin',targetId:continuity.targetId,version:4,roleIds:[continuity.employeeId]}),{code:'FINAL_ADMIN_REQUIRED'});const details=JSON.parse(continuity.events.find(item=>item.params?.[4]==='FINAL_ADMIN_REQUIRED').params[5]);assert.deepEqual(details.before.effectiveGrants,['company:admin']);assert.deepEqual(details.proposed.effectiveGrants,['requests:own']);
 });
 
 test('invitation issue validates first, commits a seven-day hashed invitation, and reveals the secret only on first handoff',async()=>{

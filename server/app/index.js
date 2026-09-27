@@ -14,7 +14,7 @@ import { authorizeDestination,resolveSignInDestination } from './authorization.j
 import { ApiError } from './errors.js';
 import {createRecovery} from './recovery.js';
 import {localRecoveryProvider} from '../platform/local-recovery-provider.js';
-import {acceptInvitation,deactivateMember,issueInvitation,listCompanyMembers,prepareInvitation,requireCompanyAdmin,validInvitationContinuation} from './administration.js';
+import {acceptInvitation,createCustomRole,deactivateMember,issueInvitation,listCompanyMembers,listRoleAdministration,prepareInvitation,replaceMemberRoles,replaceRoleGrants,requireCompanyAdmin,validInvitationContinuation} from './administration.js';
 
 export async function resolveIdentityDestination(pool,databases,actor,path,providerType='local') {
  if(path.startsWith('/accept?continuation=')) {
@@ -91,6 +91,25 @@ export function createApp({pool,databases,identity,sessions,origin,recovery}) {
  app.get('/api/v1/administration/members',async(req,res)=>{
   const context=await administrationContext(req,'administration.members-list');
   res.json(await databases.withRuntime(context.instance,listCompanyMembers));
+ });
+ app.get('/api/v1/administration/roles',async(req,res)=>{
+  const context=await administrationContext(req,'administration.roles-list');
+  res.json({...await databases.withRuntime(context.instance,listRoleAdministration),currentMemberId:context.member.id});
+ });
+ app.post('/api/v1/administration/roles',async(req,res)=>{
+  const context=await administrationContext(req,'administration.role-create');
+  const invalid=!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>!['name','grants'].includes(key));
+  res.status(201).json(await databases.withAdmin(context.instance,db=>createCustomRole(db,{...req.body,actorId:context.member.id,_invalidRequest:invalid})));
+ });
+ app.put('/api/v1/administration/roles/:roleId/grants',async(req,res)=>{
+  const context=await administrationContext(req,'administration.role-grants-replace');
+  const invalid=!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>!['version','grants'].includes(key));
+  res.json(await databases.withAdmin(context.instance,db=>replaceRoleGrants(db,{...req.body,actorId:context.member.id,roleId:req.params.roleId,_invalidRequest:invalid})));
+ });
+ app.put('/api/v1/administration/members/:memberId/roles',async(req,res)=>{
+  const context=await administrationContext(req,'administration.member-roles-replace');
+  const invalid=!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>!['version','roleIds'].includes(key));
+  res.json(await databases.withAdmin(context.instance,db=>replaceMemberRoles(db,{...req.body,actorId:context.member.id,targetId:req.params.memberId,_invalidRequest:invalid})));
  });
  app.post('/api/v1/administration/invitations',async(req,res)=>{
   const context=await administrationContext(req,'administration.invitation-issue');

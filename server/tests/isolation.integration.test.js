@@ -15,7 +15,7 @@ import {instanceContext} from '../app/instance-context.js';
 import {resolveSignInDestination} from '../app/authorization.js';
 import {createRecovery} from '../app/recovery.js';
 import {oidcFixture} from './oidc-fixture.js';
-import {acceptInvitation,deactivateMember,issueInvitation,prepareInvitation} from '../app/administration.js';
+import {acceptInvitation,deactivateMember,issueInvitation,prepareInvitation,replaceRoleGrants} from '../app/administration.js';
 
 test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC',async t=>{
  assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to a disposable PostgreSQL cluster admin URL.');
@@ -44,10 +44,11 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
    const companyAdmin=new pg.Pool({connectionString:companyUrl.toString()});
    try {
     const before=(await companyAdmin.query('SELECT id,issuer,subject FROM members')).rows;
+    await companyAdmin.query('DROP TABLE member_roles,role_permissions,roles,permissions');
     await companyAdmin.query('DROP TABLE invitations');
     await companyAdmin.query('ALTER TABLE audit DROP COLUMN details');
     await companyAdmin.query('ALTER TABLE members DROP COLUMN display_name, DROP COLUMN email, DROP COLUMN version, DROP COLUMN deactivated_at');
-    await companyAdmin.query('DELETE FROM schema_versions WHERE version IN (2,3,4)');
+    await companyAdmin.query('DELETE FROM schema_versions WHERE version IN (2,3,4,5)');
     await companyAdmin.query('ALTER TABLE members DROP COLUMN recovery_enabled');
     await companyAdmin.query('ALTER TABLE members DROP CONSTRAINT members_role_check');
     await companyAdmin.query("ALTER TABLE members ADD CONSTRAINT members_role_check CHECK (role='company_admin')");
@@ -55,6 +56,9 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
     assert.equal((await companyAdmin.query('SELECT count(*)::int AS n FROM schema_versions WHERE version=2')).rows[0].n,1);
     assert.equal((await companyAdmin.query('SELECT count(*)::int AS n FROM schema_versions WHERE version=3')).rows[0].n,1);
     assert.equal((await companyAdmin.query('SELECT count(*)::int AS n FROM schema_versions WHERE version=4')).rows[0].n,1);
+    assert.equal((await companyAdmin.query('SELECT count(*)::int AS n FROM schema_versions WHERE version=5')).rows[0].n,1);
+    assert.equal((await companyAdmin.query('SELECT count(*)::int AS n FROM roles WHERE built_in')).rows[0].n,5);
+    assert.equal((await companyAdmin.query("SELECT count(*)::int AS n FROM member_roles mr JOIN roles r ON r.id=mr.role_id WHERE r.key='company_admin'")).rows[0].n,1);
     assert.equal((await companyAdmin.query('SELECT recovery_enabled FROM members LIMIT 1')).rows[0].recovery_enabled,true);
     assert.equal((await companyAdmin.query("SELECT count(*)::int AS n FROM information_schema.columns WHERE table_name='members' AND column_name IN ('display_name','email','version','deactivated_at')")).rows[0].n,4);
     assert.deepEqual((await companyAdmin.query('SELECT id,issuer,subject FROM members')).rows,before);
@@ -188,11 +192,12 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
    const own=await binding(pool,{issuer:fixture.issuer,subject:'verified-admin'}),companyUrl=new URL(process.env.TEST_DATABASE_URL);companyUrl.pathname='/'+own.database_name;
    const companyAdmin=new pg.Pool({connectionString:companyUrl.toString()});
    try {
-    await companyAdmin.query("UPDATE members SET role='employee'");
+    const backupMember=randomUUID(),backupRole=randomUUID();await companyAdmin.query("INSERT INTO members(id,issuer,subject,role,recovery_enabled) VALUES($1,'integration','backup-admin','employee',true)",[backupMember]);await companyAdmin.query("INSERT INTO roles(id,name,built_in) VALUES($1,'Recovery administrator',false)",[backupRole]);await companyAdmin.query("INSERT INTO role_permissions(role_id,permission_key) VALUES($1,'company:admin')",[backupRole]);await companyAdmin.query('INSERT INTO member_roles(member_id,role_id) VALUES($1,$2)',[backupMember,backupRole]);
+    const builtIn=(await companyAdmin.query("SELECT id,version FROM roles WHERE key='company_admin'")).rows[0];await databases.withAdmin(own,db=>replaceRoleGrants(db,{actorId:backupMember,roleId:builtIn.id,version:builtIn.version,grants:['workspace:view','requests:own','audit:view']}));
     const revoked=await request('/api/v1/workspace?destination='+encodeURIComponent('/workspace/administration'),{headers:{cookie:authCookie}});assert.equal(revoked.status,403);assert.equal((await revoked.json()).fields.safeLanding,'/workspace/my-requests');
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM audit WHERE action='destination.open' AND subject='verified-admin'")).rows[0].n,1);
     const ownWork=await(await request('/api/v1/workspace',{headers:{cookie:authCookie}})).json();assert.deepEqual(ownWork.destinations.map(item=>item.key),['my-requests']);assert.equal(ownWork.currentSection.key,'my-requests');
-    await companyAdmin.query("UPDATE members SET role='company_admin'");
+    await databases.withAdmin(own,db=>replaceRoleGrants(db,{actorId:backupMember,roleId:builtIn.id,version:builtIn.version+1,grants:['workspace:view','requests:own','company:admin','audit:view']}));
     await companyAdmin.query('UPDATE members SET active=false');assert.equal((await request('/api/v1/session',{headers:{cookie:authCookie}})).status,403);await companyAdmin.query('UPDATE members SET active=true');
    }finally{await companyAdmin.end();}
    const issued=execFileSync(process.execPath,['server/platform/recover-local.js','verified-admin'],{env:{...process.env,CATALOG_URL:url.toString(),PROVISIONER_URL:process.env.TEST_DATABASE_URL,APP_ORIGIN:origin,OIDC_ISSUER:fixture.issuer,LOCAL_RECOVERY_VERIFIED:'yes'},encoding:'utf8'}),proof=issued.match(/Recovery code \(shown once\): (\S+)/)?.[1];assert.ok(proof);

@@ -9,7 +9,7 @@ export const DESTINATIONS = Object.freeze([
   Object.freeze({key:'administration',label:'Administration',path:'/workspace/administration',permission:'company:admin'})
 ]);
 
-const ROLE_GRANTS = Object.freeze({
+const LEGACY_ROLE_GRANTS = Object.freeze({
   company_admin:Object.freeze(['workspace:view','requests:own','company:admin']),
   employee:Object.freeze(['requests:own'])
 });
@@ -19,7 +19,21 @@ export function registeredDestination(path) {
 }
 
 export function grantsFor(member) {
-  return new Set(member?.active===false?[]:(ROLE_GRANTS[member?.role]||[]));
+  if(member?.active===false)return new Set();
+  if(Array.isArray(member?.grants))return new Set(member.grants);
+  return new Set(LEGACY_ROLE_GRANTS[member?.role]||[]);
+}
+
+export function requirePermission(member,permission) {
+ if(!grantsFor(member).has(permission))throw new ApiError('ACCESS_DENIED',403);
+ return true;
+}
+
+export function requireOwnedOrAssigned(member,subject,{ownerKey='owner_id',assigneeKey='assignee_id'}={}) {
+ if(!member?.id)throw new ApiError('ACCESS_DENIED',403);
+ if(!subject||(!subject[ownerKey]&&!subject[assigneeKey]))throw new ApiError('ACCESS_DENIED',403);
+ if(subject[ownerKey]!==member.id&&subject[assigneeKey]!==member.id)throw new ApiError('ACCESS_DENIED',403);
+ return true;
 }
 
 export function permittedDestinations(member) {
@@ -29,7 +43,7 @@ export function permittedDestinations(member) {
 
 export function safeLanding(member) {
   const destinations=permittedDestinations(member);
-  return destinations.find(destination=>destination.key==='overview')||destinations.find(destination=>destination.key==='my-requests')||null;
+  return destinations.find(destination=>destination.key==='overview')||destinations.find(destination=>destination.key==='my-requests')||destinations.find(destination=>destination.key==='administration')||null;
 }
 
 export function authorizeDestination(member, requestedPath) {

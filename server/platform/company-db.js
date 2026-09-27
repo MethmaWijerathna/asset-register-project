@@ -10,8 +10,9 @@ export class CompanyDatabases {
   await pool.query(await migration('company/002-workspace-roles.sql'));
   await pool.query(await migration('company/003-administration-recovery.sql'));
   await pool.query(await migration('company/004-member-invitations.sql'));
+  await pool.query(await migration('company/005-roles-permissions.sql'));
   await pool.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
-  await pool.query(`GRANT SELECT ON members,invitations,schema_versions TO ${role}`);
+  await pool.query(`GRANT SELECT ON members,invitations,schema_versions,permissions,roles,role_permissions,member_roles TO ${role}`);
   await pool.query(`GRANT INSERT ON audit TO ${role}`);
   await pool.query(`GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO ${role}`);
  }
@@ -27,8 +28,9 @@ export class CompanyDatabases {
      if(!(await pool.query('SELECT 1 FROM schema_versions WHERE version=2')).rowCount) await pool.query(await migration('company/002-workspace-roles.sql'));
      if(!(await pool.query('SELECT 1 FROM schema_versions WHERE version=3')).rowCount) await pool.query(await migration('company/003-administration-recovery.sql'));
      if(!(await pool.query('SELECT 1 FROM schema_versions WHERE version=4')).rowCount) await pool.query(await migration('company/004-member-invitations.sql'));
+     if(!(await pool.query('SELECT 1 FROM schema_versions WHERE version=5')).rowCount) await pool.query(await migration('company/005-roles-permissions.sql'));
      await pool.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
-     await pool.query(`GRANT SELECT ON members,invitations,schema_versions TO ${role}`);
+     await pool.query(`GRANT SELECT ON members,invitations,schema_versions,permissions,roles,role_permissions,member_roles TO ${role}`);
      await pool.query(`GRANT INSERT ON audit TO ${role}`);
      await pool.query(`GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO ${role}`);
      await pool.query('COMMIT');
@@ -55,7 +57,10 @@ export class CompanyDatabases {
    await pool.query('BEGIN');
    await this.applyMigrations(pool,role);
    const member=await pool.query("INSERT INTO members(id,issuer,subject,role) VALUES($1,$2,$3,'company_admin') ON CONFLICT(issuer,subject) DO NOTHING RETURNING id",[instance.id,instance.issuer,instance.subject]);
-   if(member.rowCount) await pool.query("INSERT INTO audit(actor_id,action,outcome) VALUES($1,'company.initialized','committed')",[instance.id]);
+   if(member.rowCount) {
+    await pool.query("INSERT INTO member_roles(member_id,role_id) SELECT $1,id FROM roles WHERE key='company_admin' ON CONFLICT DO NOTHING",[instance.id]);
+    await pool.query("INSERT INTO audit(actor_id,action,outcome) VALUES($1,'company.initialized','committed')",[instance.id]);
+   }
    await pool.query('COMMIT');
   } catch(error) { await pool.query('ROLLBACK'); throw error; } finally { await pool.end(); }
  }

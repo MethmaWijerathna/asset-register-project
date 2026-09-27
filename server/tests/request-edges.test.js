@@ -14,14 +14,14 @@ async function serve(app,run) {
 }
 
 function harness({callbackError,actor={issuer:'issuer',subject:'member'},memberId='22222222-2222-4222-8222-222222222222',memberRole='employee',recovery,enforceCsrf=false,adminQuery}={}) {
- const statements=[];
+ const statements=[],companyStatements=[];
  const instance={id:'11111111-1111-4111-8111-111111111111',company_name:'Example Company',state:'active'};
  const pool={query:async(sql,params)=>{statements.push({sql:String(sql),params});return String(sql).startsWith('SELECT * FROM instances')?{rows:[instance]}:{rows:[]};}};
  let signedIn=true;
  const sessions={get:async()=>{if(!signedIn)throw new ApiError('SIGN_IN_REQUIRED',401);return {...actor,verified_email:'member@example.test',csrf:'csrf'};},csrf(req){if(enforceCsrf&&(req.headers.origin!=='https://app.test'||req.headers['x-csrf-token']!=='csrf'))throw new ApiError('CSRF_REJECTED',403);},remove:async()=>{signedIn=false;}};
- const databases={migrate:async()=>{},withRuntime:async(_instance,run)=>run({query:async sql=>String(sql).startsWith('SELECT id,role')?{rows:[{id:memberId,role:memberRole}]}:String(sql).startsWith('SELECT id,display_name')?{rows:[{id:memberId,display_name:'Admin',role:memberRole,active:true,version:1}]}:{rows:[]}}),withAdmin:async(_instance,run)=>run({query:adminQuery||(async()=>({rows:[]}))}),close:async()=>{}};
+ const databases={migrate:async()=>{},withRuntime:async(_instance,run)=>run({query:async sql=>{sql=String(sql);companyStatements.push({scope:'runtime',sql});return sql.startsWith('SELECT id,role')?{rows:[{id:memberId,role:memberRole}]}:sql.startsWith('SELECT m.id,m.display_name')?{rows:[{id:memberId,display_name:'Admin',role:memberRole,role_names:[memberRole==='company_admin'?'Company admin':'Employee'],active:true,version:1}]}:{rows:[]};}}),withAdmin:async(_instance,run)=>run({query:async(sql,params)=>{companyStatements.push({scope:'admin',sql:String(sql),params});return adminQuery?adminQuery(sql,params):{rows:[]};}}),close:async()=>{}};
  const identity={start:async()=>{},callback:async()=>{throw callbackError||new Error('provider unavailable');}};
- return {app:createApp({pool,databases,identity,sessions,origin:'https://app.test',recovery}),statements};
+ return {app:createApp({pool,databases,identity,sessions,origin:'https://app.test',recovery}),statements,companyStatements};
 }
 
 test('malformed JSON has an honest stable mapping and callback infrastructure failures remain retryable',async()=>{
@@ -120,6 +120,17 @@ test('member administration requires server-owned Company admin and CSRF before 
   const list=await fetch(origin+'/api/v1/administration/members');assert.equal(list.status,200);assert.equal((await list.json()).members[0].role,'company_admin');
   const rejected=await fetch(origin+'/api/v1/administration/invitations',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({displayName:'Invitee',email:'invitee@example.test',operationId:'11111111-1111-4111-8111-111111111111'})});assert.equal(rejected.status,403);assert.equal((await rejected.json()).code,'CSRF_REJECTED');
  });
+});
+
+test('every role administration route neutrally denies an employee before role data reads or writes',async()=>{
+ const employee=harness(),requests=[
+  ['/api/v1/administration/roles',{}],
+  ['/api/v1/administration/roles',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Forbidden',grants:[]})}],
+  ['/api/v1/administration/roles/10000000-0000-4000-8000-000000000005/grants',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:1,grants:[]})}],
+  ['/api/v1/administration/members/22222222-2222-4222-8222-222222222222/roles',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:1,roleIds:['10000000-0000-4000-8000-000000000001']})}]
+ ];
+ await serve(employee.app,async origin=>{for(const [path,options] of requests){const response=await fetch(origin+path,options),body=await response.json();assert.equal(response.status,403,path);assert.equal(body.code,'ACCESS_DENIED',path);assert.equal(JSON.stringify(body).includes('Forbidden'),false,path);}});
+ assert.equal(employee.companyStatements.some(item=>item.scope==='admin'),false);assert.equal(employee.companyStatements.every(item=>item.scope==='runtime'&&item.sql.startsWith('SELECT id,role')),true);
 });
 
 test('authorized invitation HTTP handoff names the Company without exposing routing credentials',async()=>{
