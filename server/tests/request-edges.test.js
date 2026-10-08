@@ -48,7 +48,7 @@ test('callback denials use the validated failing identity instead of an unrelate
  const {app,statements}=harness({callbackError,actor:{issuer:'unrelated',subject:'session'}});
  await serve(app,async origin=>{const response=await fetch(origin+'/api/v1/identity/callback',{redirect:'manual'});assert.match(response.headers.get('location'),/VERIFICATION_REQUIRED/);});
  const entry=statements.find(item=>item.sql.startsWith('INSERT INTO audit')&&item.params?.[3]==='oidc.callback');
- assert.deepEqual(entry.params.slice(1),['validated-issuer','validated-subject','oidc.callback','denied']);
+ assert.deepEqual(entry.params.slice(1),['validated-issuer','validated-subject','oidc.callback','denied','VERIFICATION_REQUIRED','{}']);
 });
 
 test('draft scopes are stable per verified identity and member and separate other accounts',async()=>{
@@ -72,7 +72,7 @@ test('repeated destinations fail explicitly and attributable forbidden destinati
   const denied=await fetch(origin+'/api/v1/workspace?destination=%2Fworkspace%2Fadministration');
   assert.equal(denied.status,403);assert.equal((await denied.json()).fields.safeLanding,'/workspace/my-requests');
   const audit=statements.find(item=>item.sql.startsWith('INSERT INTO audit')&&item.params?.[3]==='destination.open');
-  assert.deepEqual(audit.params.slice(1),['issuer','member','destination.open','denied']);
+  assert.deepEqual(audit.params.slice(1),['issuer','member','destination.open','denied','ACCESS_DENIED','{}']);
  });
 });
 

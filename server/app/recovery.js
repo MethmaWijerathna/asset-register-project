@@ -10,20 +10,26 @@ const recoveryFailure=error=>{
  const failure=error instanceof ApiError?error:new ApiError('RECOVERY_FAILED',502,{repair:'Ask the installer for a new recovery code before retrying.'});
  failure.committed=true;failure.retryable=false;return failure;
 };
-async function recordOutcome(pool,identity,instanceId,action,outcome) {
- try { await audit(pool,identity,instanceId,action,outcome); } catch {}
+async function recordOutcome(pool,identity,instanceId,action,outcome,reason) {
+ try { await audit(pool,identity,instanceId,action,outcome,{reason}); } catch {}
 }
 
 export async function issueRecoveryProof({pool,databases,issuer,subject,now=new Date()}) {
  const identity={issuer,subject},instance=await binding(pool,identity);
  if(!instance||instance.state!=='active') {
-  await recordOutcome(pool,identity,instance?.id,'identity.recovery-issued','denied');
+  await recordOutcome(pool,identity,instance?.id,'identity.recovery-issued','denied','RECOVERY_NOT_ELIGIBLE');
   throw new ApiError('RECOVERY_NOT_ELIGIBLE',403);
  }
- await databases.migrate(instance);
- const member=await databases.withRuntime(instance,async db=>(await db.query('SELECT id FROM members WHERE issuer=$1 AND subject=$2 AND active AND verified AND recovery_enabled',[issuer,subject])).rows[0]);
+ let member;
+ try {
+  await databases.migrate(instance);
+  member=await databases.withRuntime(instance,async db=>(await db.query('SELECT id FROM members WHERE issuer=$1 AND subject=$2 AND active AND verified AND recovery_enabled',[issuer,subject])).rows[0]);
+ } catch(error) {
+  await recordOutcome(pool,identity,instance.id,'identity.recovery-issued','failed',error?.code||'SERVICE_UNAVAILABLE');
+  throw error;
+ }
  if(!member) {
-  await recordOutcome(pool,identity,instance.id,'identity.recovery-issued','denied');
+  await recordOutcome(pool,identity,instance.id,'identity.recovery-issued','denied','RECOVERY_NOT_ELIGIBLE');
   throw new ApiError('RECOVERY_NOT_ELIGIBLE',403);
  }
  const proof=randomBytes(32).toString('base64url'),expiresAt=new Date(now.getTime()+proofLifetimeMs),client=await pool.connect();
@@ -36,7 +42,7 @@ export async function issueRecoveryProof({pool,databases,issuer,subject,now=new 
   await audit(client,identity,instance.id,'identity.recovery-issued','committed');
   await client.query('COMMIT');
   return {proof,expiresAt};
- } catch(error) { await client.query('ROLLBACK');throw error; }
+ } catch(error) { try{await client.query('ROLLBACK');}catch{}await recordOutcome(pool,identity,instance.id,'identity.recovery-issued','failed',error.code||'SERVICE_UNAVAILABLE');throw error; }
  finally { client.release(); }
 }
 
@@ -54,7 +60,7 @@ export function createRecovery({pool,provider,providerType='local',origin,provid
    const identity={issuer:candidate.issuer,subject:candidate.subject};
    try { await provider.validate(candidate.subject,body.password); }
    catch(error) {
-    await recordOutcome(pool,identity,candidate.instance_id,'identity.recovery',error instanceof ApiError?'denied':'failed');
+    await recordOutcome(pool,identity,candidate.instance_id,'identity.recovery',error instanceof ApiError?'denied':'failed',error.code||'RECOVERY_FAILED');
     if(error instanceof ApiError)throw error;
     throw new ApiError('RECOVERY_FAILED',502,{repair:'Try again after the local identity provider is available.'});
    }
@@ -65,11 +71,11 @@ export function createRecovery({pool,provider,providerType='local',origin,provid
     if(!claimed)throw genericProofError();
     await audit(client,{issuer:claimed.issuer,subject:claimed.subject},claimed.instance_id,'identity.recovery-proof','claimed');
     await client.query('COMMIT');
-   } catch(error) { try { await client.query('ROLLBACK'); } catch {} throw error; }
+   } catch(error) { try { await client.query('ROLLBACK'); } catch {} await recordOutcome(pool,identity,candidate.instance_id,'identity.recovery',error instanceof ApiError?'denied':'failed',error.code||'RECOVERY_FAILED');throw error; }
    finally { client.release(); }
    try { await provider.reset(claimed.subject,body.password); }
    catch(error) {
-    await recordOutcome(pool,identity,claimed.instance_id,'identity.recovery','failed');
+    await recordOutcome(pool,identity,claimed.instance_id,'identity.recovery','failed',error.code||'RECOVERY_FAILED');
     throw recoveryFailure(error);
    }
    let completionClient;
@@ -82,7 +88,7 @@ export function createRecovery({pool,provider,providerType='local',origin,provid
     await completionClient.query('COMMIT');
    } catch(error) {
     if(completionClient)try { await completionClient.query('ROLLBACK'); } catch {}
-    await recordOutcome(pool,identity,claimed.instance_id,'identity.recovery','failed');
+    await recordOutcome(pool,identity,claimed.instance_id,'identity.recovery','failed',error.code||'RECOVERY_FAILED');
     throw recoveryFailure(error);
    } finally {
     completionClient?.release();

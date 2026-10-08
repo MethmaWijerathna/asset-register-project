@@ -4,7 +4,7 @@ import {api} from '../lib/api';
 import {clearSetupDraft,readSetupDraft,writeSetupDraft} from '../lib/safe-draft';
 import WorkspaceShell from './workspace-shell';
 
-const workspacePaths=new Set(['/workspace/overview','/workspace/my-requests','/workspace/administration']);
+const workspacePaths=new Set(['/workspace/overview','/workspace/my-requests','/workspace/administration','/workspace/audit-logs']);
 const operationIdPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const messages={SIGN_IN_REQUIRED:'Sign in to continue.',SESSION_EXPIRED:'Your session expired. Sign in again; ordinary unsent text can be restored.',INVALID_CALLBACK:'Sign-in could not be verified. Start sign-in again.',INVALID_CONTINUATION:'That sign-in destination is not available.',INVALID_JSON:'The request could not be read. Refresh this page and try again.',VERIFICATION_REQUIRED:'Ask your administrator to approve your local account, then sign in again.',INSTANCE_BOUND:'This identity cannot create or join another Company.',ACCESS_DENIED:'That destination is not available. Choose a permitted section.',CSRF_REJECTED:'Your request was not accepted. Refresh this page and try again.',SERVICE_UNAVAILABLE:'The service is unavailable. Check with your administrator, then retry.'};
 export default function CompanySetup({apiClient=api}){

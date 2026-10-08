@@ -38,3 +38,8 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-1-3-recover-access-without-losing-company-administration.md`
   summary: Evaluate a Keycloak fine-grained administration design that narrows the recovery service account below the built-in `manage-users` role.
   evidence: `manage-users` is realm-scoped but permits broader user management than AssetFlow's adapter uses; confirming that Keycloak's reset-password permission plus a suitably narrow provider-session revocation mechanism covers both required operations would settle the safe replacement.
+
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-6-inspect-company-activity.md`
+  summary: Run the audit migration, trigger, search, runtime-grant, and isolation assertions in the configured disposable PostgreSQL and TLS integration environment.
+  evidence: The real database assertions are present in `server/tests/isolation.integration.test.js`, but this workspace has no `TEST_DATABASE_URL` or required TLS fixtures, so mocked server tests cannot settle actual PostgreSQL trigger and query behavior.
+  resolved: On 2026-10-08, the disposable PostgreSQL and TLS integration suite passed 13/13, including these audit assertions.

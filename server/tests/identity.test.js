@@ -82,7 +82,7 @@ test('local incomplete setup retains a registered task, while hosted identities 
  assert.ok(queries.some(sql=>sql.startsWith('INSERT INTO audit')));
  const inactiveQueries=[],inactivePool={query:async(sql,params)=>{inactiveQueries.push({sql:String(sql),params});return String(sql).startsWith('SELECT * FROM instances')?{rows:[{id:'inactive-company',state:'failed'}]}:{rows:[]};}};
  await assert.rejects(resolveSignInDestination(inactivePool,{}, {issuer:'hosted',subject:'inactive'},'/','hosted'),{code:'ACCESS_DENIED'});
- assert.deepEqual(inactiveQueries.find(item=>item.sql.startsWith('INSERT INTO audit')).params,['inactive-company','hosted','inactive','sign_in.membership','denied']);
+ assert.deepEqual(inactiveQueries.find(item=>item.sql.startsWith('INSERT INTO audit')).params,['inactive-company','hosted','inactive','sign_in.membership','denied','ACCESS_DENIED','{}']);
 });
 test('deactivation is rechecked on the next request and revokes application sessions',async()=>{
  const statements=[],pool={query:async(sql)=>{statements.push(String(sql));if(String(sql).startsWith('SELECT * FROM instances'))return {rows:[{id:'company',state:'active'}]};return {rows:[]};}};

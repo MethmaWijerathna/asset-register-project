@@ -1,12 +1,13 @@
 import { binding } from '../platform/catalog.js';
-import { audit } from '../platform/audit.js';
+import { bestEffortAudit as audit } from '../platform/audit.js';
 import { instanceContext } from './instance-context.js';
 import { ApiError } from './errors.js';
 
 export const DESTINATIONS = Object.freeze([
   Object.freeze({key:'overview',label:'Overview',path:'/workspace/overview',permission:'workspace:view'}),
   Object.freeze({key:'my-requests',label:'My Requests',path:'/workspace/my-requests',permission:'requests:own'}),
-  Object.freeze({key:'administration',label:'Administration',path:'/workspace/administration',permission:'company:admin'})
+  Object.freeze({key:'administration',label:'Administration',path:'/workspace/administration',permission:'company:admin'}),
+  Object.freeze({key:'audit-logs',label:'Audit Logs',path:'/workspace/audit-logs',permission:'audit:view'})
 ]);
 
 const LEGACY_ROLE_GRANTS = Object.freeze({
@@ -43,7 +44,7 @@ export function permittedDestinations(member) {
 
 export function safeLanding(member) {
   const destinations=permittedDestinations(member);
-  return destinations.find(destination=>destination.key==='overview')||destinations.find(destination=>destination.key==='my-requests')||destinations.find(destination=>destination.key==='administration')||null;
+  return destinations.find(destination=>destination.key==='overview')||destinations.find(destination=>destination.key==='my-requests')||destinations.find(destination=>destination.key==='administration')||destinations[0]||null;
 }
 
 export function authorizeDestination(member, requestedPath) {
@@ -60,7 +61,7 @@ export async function resolveSignInDestination(pool,databases,identity,continuat
   const instance=await binding(pool,identity);
   if(!instance||instance.state!=='active') {
     if(providerType==='local') return continuationPath;
-    await audit(pool,identity,instance?.id,'sign_in.membership','denied');
+    await audit(pool,identity,instance?.id,'sign_in.membership','denied',{reason:'ACCESS_DENIED'});
     throw new ApiError('ACCESS_DENIED',403);
   }
   const context=await instanceContext(pool,databases,identity);
@@ -69,7 +70,7 @@ export async function resolveSignInDestination(pool,databases,identity,continuat
     return current.path;
   } catch(error) {
     if(error instanceof ApiError&&error.code==='ACCESS_DENIED') {
-      await audit(pool,identity,instance.id,'destination.resume','denied');
+      await audit(pool,identity,instance.id,'destination.resume','denied',{reason:'ACCESS_DENIED'});
       const landing=safeLanding(context.member);
       if(landing) return `${landing.path}?access=denied`;
     }

@@ -3,6 +3,8 @@ import {grantsFor} from './authorization.js';
 import {ApiError} from './errors.js';
 import {hash,secret} from './session.js';
 import {audit as catalogAudit} from '../platform/audit.js';
+import {binding} from '../platform/catalog.js';
+import {safeAuditText} from '../../src/lib/audit-contract.js';
 
 const allowedChanges=new Set(['role','active','verified','recoveryEnabled']);
 const allowedRoles=new Set(['company_admin','employee']);
@@ -24,18 +26,19 @@ function normalizeEmail(value) {
  return email;
 }
 function normalizeName(value) {
- if(typeof value!=='string'||/[\u0000-\u001f\u007f]/.test(value))throw new ApiError('INVALID_FIELDS',400,{displayName:'Enter a name without control characters.'});
+ if(!safeAuditText(value,500))throw new ApiError('INVALID_FIELDS',400,{displayName:'Enter a name without control characters.'});
  const name=value.trim().replace(/\s{2,}/g,' ');
- if(name.length<2||name.length>120)throw new ApiError('INVALID_FIELDS',400,{displayName:'Enter between 2 and 120 characters.'});
+ if([...name].length<2||[...name].length>120)throw new ApiError('INVALID_FIELDS',400,{displayName:'Enter between 2 and 120 characters.'});
  return name;
 }
 function normalizeRoleName(value) {
- if(typeof value!=='string'||/[\u0000-\u001f\u007f]/.test(value))throw new ApiError('INVALID_FIELDS',400,{name:'Enter a role name without control characters.'});
+ if(!safeAuditText(value,500))throw new ApiError('INVALID_FIELDS',400,{name:'Enter a role name without control characters.'});
  const name=value.trim().replace(/\s{2,}/g,' ');
- if(name.length<2||name.length>80)throw new ApiError('INVALID_FIELDS',400,{name:'Enter between 2 and 80 characters.'});
+ if([...name].length<2||[...name].length>80)throw new ApiError('INVALID_FIELDS',400,{name:'Enter between 2 and 80 characters.'});
  return name;
 }
 function validUuid(value){return typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);}
+function attemptedName(value,normalize) {try{return normalize(value);}catch{return undefined;}}
 async function validateGrantKeys(db,grantKeys) {
  if(!Array.isArray(grantKeys)||grantKeys.some(key=>typeof key!=='string')||new Set(grantKeys).size!==grantKeys.length)throw new ApiError('INVALID_FIELDS',400,{grants:'Choose each known permission at most once.'});
  const known=(await db.query('SELECT key FROM permissions ORDER BY key')).rows.map(row=>row.key);
@@ -71,24 +74,24 @@ export function assertAdministrationContinuity(members) {
 }
 
 export async function changeMemberAccess(db,{actorId,targetId,changes}) {
- if(!validChanges(changes)) throw new ApiError('INVALID_FIELDS');
- let blocked;
- await db.query('BEGIN');
+ let blocked,target,started=false;
  try {
+  if(!validChanges(changes)) throw new ApiError('INVALID_FIELDS');
+  await db.query('BEGIN');started=true;
   const members=(await db.query('SELECT id,role,active,verified,recovery_enabled FROM members ORDER BY id FOR UPDATE')).rows;
-  const target=members.find(member=>member.id===targetId);
+  target=members.find(member=>member.id===targetId);
   if(!target) throw new ApiError('NOT_FOUND',404);
   const prospective=members.map(member=>member.id===targetId?{...member,...changes,recovery_enabled:changes.recoveryEnabled??member.recovery_enabled}:member);
   assertAdministrationContinuity(prospective);
   await db.query('UPDATE members SET role=$2,active=$3,verified=$4,recovery_enabled=$5 WHERE id=$1',[targetId,changes.role??target.role,changes.active??target.active,changes.verified??target.verified,changes.recoveryEnabled??target.recovery_enabled]);
-  await db.query("INSERT INTO audit(actor_id,subject_id,action,outcome) VALUES($1,$2,'administration.access-change','committed')",[actorId,targetId]);
+  await db.query("INSERT INTO audit(actor_id,subject_id,action,outcome,details) VALUES($1,$2,'administration.access-change','committed',$3)",[actorId,targetId,JSON.stringify({before:{role:target.role,active:target.active,verified:target.verified,recoveryEnabled:target.recovery_enabled},after:{role:changes.role??target.role,active:changes.active??target.active,verified:changes.verified??target.verified,recoveryEnabled:changes.recoveryEnabled??target.recovery_enabled}})]);
   await db.query('COMMIT');
  } catch(error) {
-  await db.query('ROLLBACK');
+  if(started)try{await db.query('ROLLBACK');}catch{}
   blocked=error;
  }
  if(blocked) {
-  if(['FINAL_ADMIN_REQUIRED','RECOVERY_PATH_REQUIRED'].includes(blocked.code)) await db.query("INSERT INTO audit(actor_id,subject_id,action,outcome,reason) VALUES($1,$2,'administration.access-change','denied',$3)",[actorId,targetId,blocked.code]);
+  await deniedRoleAudit(db,{actorId,subjectId:target?.id,action:'administration.access-change',error:blocked,context:{targetId:validUuid(targetId)?targetId:undefined}});
   throw blocked;
  }
  return {committed:true};
@@ -126,7 +129,7 @@ async function deniedRoleAudit(db,{actorId,subjectId,action,error,context={}}) {
 
 export async function createCustomRole(db,args={}) {
  let {actorId,name,grants}=args;
- const roleId=randomUUID(),proposed={name:typeof name==='string'?name.trim().slice(0,80):undefined};let started=false;
+ const roleId=randomUUID(),proposed={name:attemptedName(name,normalizeRoleName)};let started=false;
  try {
   if(args._invalidRequest||Object.keys(args).some(key=>!['actorId','name','grants','_invalidRequest'].includes(key)))throw new ApiError('INVALID_FIELDS');
   name=normalizeRoleName(name);grants=await validateGrantKeys(db,grants);proposed.name=name;proposed.grants=grants;
@@ -136,7 +139,7 @@ export async function createCustomRole(db,args={}) {
   for(const key of grants)await db.query('INSERT INTO role_permissions(role_id,permission_key) VALUES($1,$2)',[roleId,key]);
   await db.query("INSERT INTO audit(actor_id,action,outcome,details) VALUES($1,'administration.role-created','committed',$2)",[actorId,JSON.stringify({roleId,before:null,after:{name,grants,version:1}})]);
   await db.query('COMMIT');return {...role,grants,committed:true};
- } catch(error) { if(started)await db.query('ROLLBACK');const mapped=error?.code==='23505'?new ApiError('DUPLICATE_ROLE_NAME',409,{name:'A role with this name already exists.'}):error;await deniedRoleAudit(db,{actorId,action:'administration.role-created',error:mapped,context:{proposed}});throw mapped; }
+ } catch(error) { if(started)try{await db.query('ROLLBACK');}catch{}const mapped=error?.code==='23505'?new ApiError('DUPLICATE_ROLE_NAME',409,{name:'A role with this name already exists.'}):error;await deniedRoleAudit(db,{actorId,action:'administration.role-created',error:mapped,context:{proposed}});throw mapped; }
 }
 
 export async function replaceRoleGrants(db,args={}) {
@@ -155,7 +158,7 @@ export async function replaceRoleGrants(db,args={}) {
   if(affected.length)await db.query('UPDATE members SET version=version+1 WHERE id=ANY($1::uuid[])',[affected]);
   await db.query("INSERT INTO audit(actor_id,action,outcome,details) VALUES($1,'administration.role-grants-replaced','committed',$2)",[actorId,JSON.stringify({roleId,before:context.before,after:{...context.proposed,version:version+1}})]);
   await db.query('COMMIT');return {committed:true,version:version+1};
- } catch(error) { if(started)await db.query('ROLLBACK');await deniedRoleAudit(db,{actorId,action:'administration.role-grants-replaced',error,context});throw error; }
+ } catch(error) { if(started)try{await db.query('ROLLBACK');}catch{}await deniedRoleAudit(db,{actorId,action:'administration.role-grants-replaced',error,context});throw error; }
 }
 
 export async function replaceMemberRoles(db,args={}) {
@@ -177,15 +180,16 @@ export async function replaceMemberRoles(db,args={}) {
   const after=(await db.query('SELECT COALESCE(array_agg(DISTINCT rp.permission_key),\'{}\') AS grants FROM member_roles mr JOIN role_permissions rp ON rp.role_id=mr.role_id WHERE mr.member_id=$1',[targetId])).rows[0]?.grants||[];
   await db.query("INSERT INTO audit(actor_id,subject_id,action,outcome,details) VALUES($1,$2,'administration.member-roles-replaced','committed',$3)",[actorId,targetId,JSON.stringify({before:{roleIds:beforeRoles,effectiveGrants:beforeGrants,version},after:{roleIds,effectiveGrants:after,version:version+1}})]);
   await db.query('COMMIT');return {committed:true,version:version+1,effectiveGrants:after};
- } catch(error) { if(started)await db.query('ROLLBACK');await deniedRoleAudit(db,{actorId,subjectId:member?.id,action:'administration.member-roles-replaced',error,context});throw error; }
+ } catch(error) { if(started)try{await db.query('ROLLBACK');}catch{}await deniedRoleAudit(db,{actorId,subjectId:member?.id,action:'administration.member-roles-replaced',error,context});throw error; }
 }
 
-async function auditInvitationFailure(db,actorId,error) {
+async function auditInvitationFailure(db,actorId,error,displayName) {
  const outcome=error instanceof ApiError&&error.status<500?'denied':'failed',reason=error?.code||'SERVICE_UNAVAILABLE';
- try { await (db.freshQuery||db.query)("INSERT INTO audit(actor_id,action,outcome,reason) VALUES($1,'administration.invitation-issued',$2,$3)",[actorId,outcome,reason]); } catch {}
+ try { await (db.freshQuery||db.query)("INSERT INTO audit(actor_id,action,outcome,reason,details) VALUES($1,'administration.invitation-issued',$2,$3,$4)",[actorId,outcome,reason,JSON.stringify({displayName:attemptedName(displayName,normalizeName)})]); } catch {}
 }
 
-async function issueInvitationCommand({db,catalog,instance,actorId,displayName,email,operationId,now=new Date()}) {
+async function issueInvitationCommand({db,catalog,instance,actorId,displayName,email,operationId,now=new Date(),_invalidRequest}) {
+ if(_invalidRequest)throw new ApiError('INVALID_FIELDS');
  displayName=normalizeName(displayName);email=normalizeEmail(email);
  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(operationId||''))throw new ApiError('INVALID_OPERATION');
  const token=secret(),tokenHash=hash(token),id=randomUUID(),expiresAt=new Date(now.getTime()+INVITATION_LIFETIME_MS);
@@ -199,7 +203,7 @@ async function issueInvitationCommand({db,catalog,instance,actorId,displayName,e
    if((await db.query('SELECT 1 FROM members WHERE lower(email)=lower($1)',[email])).rowCount)throw new ApiError('INVALID_FIELDS',400,{email:'This verified email already belongs to a Company member.'});
    if((await db.query('SELECT 1 FROM invitations WHERE lower(email)=lower($1) AND accepted_at IS NULL AND expires_at>$2',[email,now])).rowCount)throw new ApiError('INVALID_FIELDS',400,{email:'An unexpired invitation already exists for this email.'});
    row=(await db.query('INSERT INTO invitations(id,operation_id,inviter_id,display_name,email,token_hash,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *',[id,operationId,actorId,displayName,email,tokenHash,expiresAt])).rows[0];created=true;
-   await db.query("INSERT INTO audit(actor_id,action,outcome,details) VALUES($1,'administration.invitation-issued','committed',$2)",[actorId,JSON.stringify({invitationId:id,email})]);
+   await db.query("INSERT INTO audit(actor_id,action,outcome,details) VALUES($1,'administration.invitation-issued','committed',$2)",[actorId,JSON.stringify({invitationId:id,displayName})]);
   }
   try { routeCreated=!!(await catalog.query('INSERT INTO invitation_routes(token_hash,instance_id,expires_at) VALUES($1,$2,$3) ON CONFLICT (token_hash) DO NOTHING RETURNING token_hash',[row.token_hash,instance.id,row.expires_at])).rowCount; }
   catch { const error=new ApiError('INVITATION_ROUTE_UNAVAILABLE',503,{repair:'No invitation committed. Retry this operation safely.'});error.retryable=true;throw error; }
@@ -220,7 +224,7 @@ async function issueInvitationCommand({db,catalog,instance,actorId,displayName,e
 
 export async function issueInvitation(args) {
  try { return await issueInvitationCommand(args); }
- catch(error) { await auditInvitationFailure(args.db,args.actorId,error);throw error; }
+ catch(error) { await auditInvitationFailure(args.db,args.actorId,error,args.displayName);throw error; }
 }
 
 export async function prepareInvitation(catalog,rawToken,{now=new Date()}={}) {
@@ -246,19 +250,18 @@ export async function validInvitationContinuation(catalog,continuation,{now=new 
  return !!(await catalog.query('SELECT 1 FROM invitation_continuations WHERE continuation_hash=$1 AND consumed_at IS NULL AND expires_at>$2',[hash(continuation),now])).rows[0];
 }
 
-export async function acceptInvitation({catalog,databases,identity,continuation,now=new Date()}) {
- if(!identity?.email)throw invitationDenied();
- if(typeof continuation!=='string'||continuation.length<20||continuation.length>200)throw invitationDenied();
- let verifiedEmail;
- try { verifiedEmail=normalizeEmail(identity.email); } catch { throw invitationDenied(); }
- const continuationHash=hash(continuation||'');
- const client=typeof catalog.connect==='function'?await catalog.connect():catalog;
- let route,member,companyCommitted=false;
+export async function acceptInvitation({catalog,databases,identity,continuation,now=new Date(),_invalidRequest}) {
+ let client,route,member,invitationId,invitationName,companyCommitted=false;
  try {
+  if(_invalidRequest||!identity?.email||typeof continuation!=='string'||continuation.length<20||continuation.length>200)throw invitationDenied();
+  let verifiedEmail;try{verifiedEmail=normalizeEmail(identity.email);}catch{throw invitationDenied();}
+  const continuationHash=hash(continuation);
+  client=typeof catalog.connect==='function'?await catalog.connect():catalog;
   await client.query('BEGIN');
   route=(await client.query("SELECT c.token_hash,r.instance_id,r.expires_at,r.accepted_at,i.* FROM invitation_continuations c JOIN invitation_routes r ON r.token_hash=c.token_hash JOIN instances i ON i.id=r.instance_id WHERE c.continuation_hash=$1 AND c.consumed_at IS NULL AND c.expires_at>$2 FOR UPDATE OF c,r",[continuationHash,now])).rows[0];
   if(!route||route.accepted_at||new Date(route.expires_at)<=now)throw invitationDenied();
-  const preflight=await databases.withAdmin(route,async db=>(await db.query('SELECT email,expires_at,accepted_at,accepted_member_id FROM invitations WHERE token_hash=$1',[route.token_hash])).rows[0]);
+  const preflight=await databases.withAdmin(route,async db=>(await db.query('SELECT email,expires_at,accepted_at,accepted_member_id,id,display_name FROM invitations WHERE token_hash=$1',[route.token_hash])).rows[0]);
+  invitationId=preflight?.id;invitationName=safeAuditText(preflight?.display_name,120);
   if(!preflight||new Date(preflight.expires_at)<=now||normalizeEmail(preflight.email)!==verifiedEmail)throw invitationDenied();
   await client.query("INSERT INTO identity_bindings(issuer,subject,instance_id,state) VALUES($1,$2,$3,'pending') ON CONFLICT (issuer,subject) DO NOTHING",[identity.issuer,identity.subject,route.instance_id]);
   const own=(await client.query('SELECT instance_id,state FROM identity_bindings WHERE issuer=$1 AND subject=$2 FOR UPDATE',[identity.issuer,identity.subject])).rows[0];
@@ -280,7 +283,7 @@ export async function acceptInvitation({catalog,databases,identity,continuation,
     await db.query('UPDATE invitations SET accepted_at=$2,accepted_member_id=$3,version=version+1 WHERE id=$1',[invitation.id,now,acceptedMember.id]);
     await db.query("INSERT INTO audit(actor_id,subject_id,action,outcome,details) VALUES($1,$1,'administration.invitation-accepted','committed',$2)",[acceptedMember.id,JSON.stringify({invitationId:invitation.id})]);
     await db.query('COMMIT');return acceptedMember;
-   } catch(error) { await db.query('ROLLBACK');throw error; }
+   } catch(error) { try{await db.query('ROLLBACK');}catch{}throw error; }
   });
   companyCommitted=true;
   await client.query("UPDATE identity_bindings SET state='active',updated_at=now() WHERE issuer=$1 AND subject=$2 AND instance_id=$3",[identity.issuer,identity.subject,route.instance_id]);
@@ -289,18 +292,21 @@ export async function acceptInvitation({catalog,databases,identity,continuation,
   await client.query('COMMIT');
   return {committed:true,companyName:route.company_name,member:{id:member.id,role:member.role,active:member.active}};
  } catch(error) {
-  try { await client.query('ROLLBACK'); } catch {}
-  try { await catalogAudit(catalog,identity,route?.instance_id,'invitation.accept',error instanceof ApiError?'denied':'failed'); } catch {}
+  try { await client?.query('ROLLBACK'); } catch {}
+  try {
+   const own=await binding(catalog,identity),scope=own?.id||route?.instance_id;
+   await catalogAudit(catalog,identity,scope,'invitation.accept',error instanceof ApiError?'denied':'failed',{reason:error?.code||'SERVICE_UNAVAILABLE',entityId:!own||own.id===route?.instance_id?invitationId:undefined,entityName:!own||own.id===route?.instance_id?invitationName:undefined});
+  } catch {}
   if(error instanceof ApiError)throw error;
   const pending=new ApiError(companyCommitted?'INVITATION_BINDING_PENDING':'INVITATION_ACCEPTANCE_PENDING',503,{repair:companyCommitted?'Your membership committed. Retry this acceptance link to finish sign-in routing.':'No access is active yet. Retry the invitation safely.'});pending.committed=companyCommitted;pending.retryable=true;throw pending;
- } finally { if(client!==catalog)client.release(); }
+ } finally { if(client&&client!==catalog)client.release(); }
 }
 
-export async function deactivateMember({db,catalog,actorId,targetId,version}) {
- if(!Number.isInteger(version)||version<1)throw new ApiError('INVALID_FIELDS');
- let target,alreadyInactive=false,resultVersion;
- await db.query('BEGIN');
+export async function deactivateMember({db,catalog,actorId,targetId,version,_invalidRequest}) {
+ let target,alreadyInactive=false,resultVersion,started=false;
  try {
+  if(_invalidRequest||!Number.isInteger(version)||version<1)throw new ApiError('INVALID_FIELDS');
+  await db.query('BEGIN');started=true;
   const members=(await db.query('SELECT id,issuer,subject,role,active,verified,recovery_enabled,version FROM members ORDER BY id FOR UPDATE')).rows;
   const grantRows=(await db.query(`SELECT m.id,COALESCE(array_agg(DISTINCT rp.permission_key) FILTER (WHERE rp.permission_key IS NOT NULL),'{}') AS grants
    FROM members m LEFT JOIN member_roles mr ON mr.member_id=m.id LEFT JOIN role_permissions rp ON rp.role_id=mr.role_id GROUP BY m.id`)).rows;
@@ -316,7 +322,7 @@ export async function deactivateMember({db,catalog,actorId,targetId,version}) {
    await db.query("INSERT INTO audit(actor_id,subject_id,action,outcome,details) VALUES($1,$2,'administration.member-deactivated','committed',$3)",[actorId,targetId,JSON.stringify({before:{active:true,version},after:{active:false,version:resultVersion}})]);
   } else resultVersion=target.version;
   await db.query('COMMIT');
- } catch(error) { await db.query('ROLLBACK');try{await db.query("INSERT INTO audit(actor_id,subject_id,action,outcome,reason) VALUES($1,$2,'administration.member-deactivated',$3,$4)",[actorId,target?.id||null,error instanceof ApiError&&error.status<500?'denied':'failed',error?.code||'SERVICE_UNAVAILABLE']);}catch{}throw error; }
+ } catch(error) { if(started)try{await db.query('ROLLBACK');}catch{}await deniedRoleAudit(db,{actorId,subjectId:target?.id,action:'administration.member-deactivated',error,context:{targetId:validUuid(targetId)?targetId:undefined}});throw error; }
  try { await catalog.query('DELETE FROM sessions WHERE issuer=$1 AND subject=$2',[target.issuer,target.subject]); }
  catch { try{await db.query("INSERT INTO audit(actor_id,subject_id,action,outcome,reason) VALUES($1,$2,'administration.session-revocation','failed','SESSION_REVOCATION_PENDING')",[actorId,targetId]);}catch{}const error=new ApiError('SESSION_REVOCATION_PENDING',503,{repair:'The membership is inactive. Retry this action to finish removing stored sessions.'});error.committed=true;error.retryable=true;throw error; }
  if(alreadyInactive)try{await db.query("INSERT INTO audit(actor_id,subject_id,action,outcome) VALUES($1,$2,'administration.session-revocation','committed')",[actorId,targetId]);}catch{}

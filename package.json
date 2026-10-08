@@ -14,7 +14,7 @@
     "test:unit": "node --test src/lib/lifecycle.test.js src/lib/api.test.js src/lib/safe-draft.test.js",
     "test:ui": "vitest run --config vitest.config.js",
     "start": "node server/app/index.js",
-    "test:server": "node --test server/tests/administration.test.js server/tests/identity.test.js server/tests/provisioning.test.js server/tests/recovery.test.js server/tests/request-edges.test.js",
+    "test:server": "node --test server/tests/administration.test.js server/tests/identity.test.js server/tests/provisioning.test.js server/tests/recovery.test.js server/tests/request-edges.test.js server/tests/audit-log.test.js",
     "test:integration": "node --test --test-concurrency=1 server/tests/isolation.integration.test.js",
     "test:keycloak": "node server/tests/keycloak.smoke.js",
     "configure:local-identity": "node server/platform/configure-local-identity.js",

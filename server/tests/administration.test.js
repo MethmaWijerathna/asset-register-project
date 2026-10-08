@@ -16,8 +16,8 @@ test('owner command rolls back a lockout and records actor, subject, outcome, an
  const db={query:async(sql,params)=>{queries.push({sql:String(sql),params});if(String(sql).startsWith('SELECT id'))return {rows:members};return {rows:[]};}};
  await assert.rejects(changeMemberAccess(db,{actorId:'admin',targetId:'admin',changes:{active:false}}),{code:'FINAL_ADMIN_REQUIRED'});
  assert.ok(queries.some(item=>item.sql==='ROLLBACK'));
- const audit=queries.find(item=>item.sql.includes("'denied'"));
- assert.deepEqual(audit.params,['admin','admin','FINAL_ADMIN_REQUIRED']);
+ const audit=queries.find(item=>item.sql.startsWith('INSERT INTO audit'));
+ assert.deepEqual(audit.params.slice(0,5),['admin','admin','administration.access-change','denied','FINAL_ADMIN_REQUIRED']);
  assert.equal(queries.some(item=>item.sql.startsWith('UPDATE members')),false);
 });
 
@@ -35,7 +35,7 @@ test('owner command rejects untyped booleans and unknown roles before continuity
  await assert.rejects(changeMemberAccess(db,{actorId:'admin',targetId:'admin',changes:{active:'false'}}),{code:'INVALID_FIELDS'});
  await assert.rejects(changeMemberAccess(db,{actorId:'admin',targetId:'admin',changes:{role:'owner'}}),{code:'INVALID_FIELDS'});
  await assert.rejects(changeMemberAccess(db,{actorId:'admin',targetId:'admin',changes:{}}),{code:'INVALID_FIELDS'});
- assert.deepEqual(queries,[]);
+ assert.equal(queries.length,3);assert.ok(queries.every(sql=>sql.startsWith('INSERT INTO audit')));
 });
 
 test('custom roles validate the permission catalog and commit grants with an atomic audit',async()=>{
@@ -163,7 +163,7 @@ test('mismatch and foreign binding disclose nothing and grant no membership',asy
 test('interrupted acceptance remains inactive and a retry converges without a duplicate member',async()=>{
  const fixture=acceptanceFixture({failCompanyOnce:true}),args={...fixture,continuation:'r'.repeat(32)};
  await assert.rejects(acceptInvitation(args),error=>error.code==='INVITATION_ACCEPTANCE_PENDING'&&!error.committed&&error.retryable);
- assert.equal(fixture.catalogEvents.some(item=>item.sql.includes("state='active'")),false);
+ assert.equal(fixture.catalogEvents.some(item=>item.sql.startsWith('UPDATE identity_bindings')&&item.sql.includes("state='active'")),false);
  const result=await acceptInvitation(args);assert.equal(result.committed,true);assert.equal(fixture.companyEvents.filter(item=>item.sql.startsWith('INSERT INTO members')).length,2);assert.ok(fixture.member);
 });
 

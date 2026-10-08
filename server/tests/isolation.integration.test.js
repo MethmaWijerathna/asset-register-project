@@ -15,7 +15,9 @@ import {instanceContext} from '../app/instance-context.js';
 import {resolveSignInDestination} from '../app/authorization.js';
 import {createRecovery} from '../app/recovery.js';
 import {oidcFixture} from './oidc-fixture.js';
-import {acceptInvitation,deactivateMember,issueInvitation,prepareInvitation,replaceRoleGrants} from '../app/administration.js';
+import {acceptInvitation,changeMemberAccess,deactivateMember,issueInvitation,prepareInvitation,replaceRoleGrants} from '../app/administration.js';
+import {readAuditLogs} from '../app/audit-log.js';
+import {audit} from '../platform/audit.js';
 
 test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC',async t=>{
  assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to a disposable PostgreSQL cluster admin URL.');
@@ -35,7 +37,7 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
    const row=await binding(pool,a);assert.equal(row.state,'active');
    assert.equal((await pool.query('SELECT count(*)::int AS n FROM instances')).rows[0].n,1);
    assert.equal((await pool.query('SELECT count(*)::int AS n FROM identity_bindings WHERE issuer=$1 AND subject=$2 AND state=\'active\'',[a.issuer,a.subject])).rows[0].n,1);
-   assert.equal((await pool.query('SELECT count(*)::int AS n FROM schema_versions WHERE version=4')).rows[0].n,1);
+   assert.deepEqual((await pool.query('SELECT version FROM schema_versions ORDER BY version')).rows.map(row=>row.version),[1,2,3,4,5]);
    await databases.withRuntime(row,async db=>assert.equal((await db.query('SELECT count(*)::int AS n FROM members')).rows[0].n,1));
    await assert.rejects(provisioning.create(a,'Another',randomUUID()),{code:'INSTANCE_BOUND'});
   });
@@ -44,11 +46,16 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
    const companyAdmin=new pg.Pool({connectionString:companyUrl.toString()});
    try {
     const before=(await companyAdmin.query('SELECT id,issuer,subject FROM members')).rows;
+    await companyAdmin.query('DROP TRIGGER audit_presentation ON audit');
+    await companyAdmin.query('DROP FUNCTION capture_audit_presentation()');
+    await companyAdmin.query('DROP FUNCTION audit_display_text(text,integer)');
+    await companyAdmin.query('ALTER TABLE audit DROP COLUMN presentation');
+    await companyAdmin.query('DROP INDEX audit_newest');
     await companyAdmin.query('DROP TABLE member_roles,role_permissions,roles,permissions');
     await companyAdmin.query('DROP TABLE invitations');
     await companyAdmin.query('ALTER TABLE audit DROP COLUMN details');
     await companyAdmin.query('ALTER TABLE members DROP COLUMN display_name, DROP COLUMN email, DROP COLUMN version, DROP COLUMN deactivated_at');
-    await companyAdmin.query('DELETE FROM schema_versions WHERE version IN (2,3,4,5)');
+    await companyAdmin.query('DELETE FROM schema_versions WHERE version>1');
     await companyAdmin.query('ALTER TABLE members DROP COLUMN recovery_enabled');
     await companyAdmin.query('ALTER TABLE members DROP CONSTRAINT members_role_check');
     await companyAdmin.query("ALTER TABLE members ADD CONSTRAINT members_role_check CHECK (role='company_admin')");
@@ -57,6 +64,7 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
     assert.equal((await companyAdmin.query('SELECT count(*)::int AS n FROM schema_versions WHERE version=3')).rows[0].n,1);
     assert.equal((await companyAdmin.query('SELECT count(*)::int AS n FROM schema_versions WHERE version=4')).rows[0].n,1);
     assert.equal((await companyAdmin.query('SELECT count(*)::int AS n FROM schema_versions WHERE version=5')).rows[0].n,1);
+    assert.deepEqual((await companyAdmin.query('SELECT version FROM schema_versions ORDER BY version')).rows.map(row=>row.version),[1,2,3,4,5,6]);
     assert.equal((await companyAdmin.query('SELECT count(*)::int AS n FROM roles WHERE built_in')).rows[0].n,5);
     assert.equal((await companyAdmin.query("SELECT count(*)::int AS n FROM member_roles mr JOIN roles r ON r.id=mr.role_id WHERE r.key='company_admin'")).rows[0].n,1);
     assert.equal((await companyAdmin.query('SELECT recovery_enabled FROM members LIMIT 1')).rows[0].recovery_enabled,true);
@@ -94,11 +102,44 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
    const final=await binding(pool,b);assert.equal(final.database_name,initial.database_name);assert.equal(final.id,initial.id);
    await databases.withRuntime(final,async db=>assert.equal((await db.query('SELECT count(*)::int AS n FROM members')).rows[0].n,1));
   });
+  await t.test('live audit projection preserves trigger snapshots, filters both sources, paginates and isolates Companies',async()=>{
+   const own=await binding(pool,a),foreign=await binding(pool,b),memberId=randomUUID(),canary='SECRET_PAYLOAD_CANARY';
+   await databases.withAdmin(own,async db=>{
+    await db.query('UPDATE members SET display_name=$2 WHERE id=$1',[own.id,'Saved administrator']);
+    await db.query("INSERT INTO members(id,issuer,subject,role,display_name) VALUES($1,'test','audit-target','employee','Saved employee')",[memberId]);
+    await changeMemberAccess(db,{actorId:own.id,targetId:memberId,changes:{active:false}});
+    const saved=(await db.query("SELECT presentation FROM audit WHERE action='administration.access-change' ORDER BY id DESC LIMIT 1")).rows[0].presentation;
+    assert.equal(saved.actorName,'Saved administrator');assert.equal(saved.entityName,'Saved employee');assert.equal(saved.entityType,'member');assert.equal(saved.before.active,true);assert.equal(saved.after.active,false);
+    await db.query('UPDATE members SET display_name=$2 WHERE id=$1',[own.id,'Renamed administrator']);
+    await db.query('UPDATE members SET display_name=$2 WHERE id=$1',[memberId,'Renamed employee']);
+    await db.query("INSERT INTO audit(actor_id,action,outcome,details,created_at) VALUES($1,'administration.role-created','committed',$2,'2040-01-01T00:00:00.123456Z')",[own.id,JSON.stringify({roleId:randomUUID(),after:{name:'Timed Company role',grants:[]},password:canary})]);
+   });
+   await audit(pool,a,own.id,'company.provision','failed',{entityName:'Catalog saved Company',reason:'INITIALIZATION_FAILED'});
+   await pool.query("INSERT INTO audit(instance_id,issuer,subject,action,outcome,presentation,created_at) VALUES($1,'test','timed','company.activated','committed',$2,'2040-01-01T00:00:00.123456Z'),($1,'test','microsecond','company.activated','committed',$3,'2040-01-01T00:00:00.123457Z')",[own.id,JSON.stringify({entityName:'Timed catalog Company'}),JSON.stringify({entityName:'Newest microsecond'})]);
+   await audit(pool,b,foreign.id,'company.activated','committed',{entityName:'Foreign Company canary'});
+   await audit(pool,a,null,'company.activated','committed',{entityName:'Unbound Company canary'});
+   const read=query=>databases.withRuntime(own,db=>readAuditLogs({catalog:pool,db,instance:own,query}));
+   const access=(await read({search:'Saved employee'})).entries;assert.equal(access.length,1);assert.equal(access[0].actor.name,'Saved administrator');assert.equal(access[0].before.active,true);assert.equal(access[0].after.active,false);
+   assert.equal((await read({search:'Renamed employee'})).entries.length,0);
+   assert.equal((await read({search:'Catalog saved Company'})).entries.length,1);
+   assert.equal((await read({search:'INITIALIZATION FAILED'})).entries.length,1);
+   for(const search of [canary,'Foreign Company canary','Unbound Company canary','no-such-activity'])assert.equal((await read({search})).entries.length,0,search);
+   const first=await read({limit:'2',from:'2040-01-01',to:'2040-01-01'});assert.equal(first.entries[0].entity.name,'Newest microsecond');assert.equal(first.entries[1].entity.name,'Timed Company role');assert.ok(first.nextCursor);
+   const second=await read({limit:'2',from:'2040-01-01',to:'2040-01-01',cursor:first.nextCursor});assert.equal(second.entries.length,1);assert.equal(second.entries[0].entity.name,'Timed catalog Company');assert.equal(second.nextCursor,null);
+   const recent=await databases.withRuntime(own,db=>readAuditLogs({catalog:pool,db,instance:own,recent:true,query:{limit:'2'}}));assert.deepEqual(recent.entries,first.entries);
+   assert.equal(new Set([...first.entries,...second.entries].map(entry=>entry.id)).size,3);assert.ok(first.entries.every(entry=>/^[A-Za-z0-9_-]{43}$/.test(entry.id)));
+   await databases.withRuntime(own,async db=>{await assert.rejects(db.query("UPDATE audit SET outcome='failed'"),/permission denied/);await assert.rejects(db.query('DELETE FROM audit'),/permission denied/);});
+  });
+  await t.test('catalog audit migration upgrades older rows without losing historical events',async()=>{
+   const before=(await pool.query('SELECT count(*)::int AS n FROM audit')).rows[0].n;
+   await pool.query('ALTER TABLE audit DROP COLUMN reason,DROP COLUMN presentation');await pool.query('DROP INDEX audit_instance_newest');await pool.query('DELETE FROM schema_versions WHERE version=5');
+   await migrateCatalog(pool);assert.deepEqual((await pool.query('SELECT version FROM schema_versions ORDER BY version')).rows.map(row=>row.version),[1,2,3,4,5]);assert.equal((await pool.query('SELECT count(*)::int AS n FROM audit')).rows[0].n,before);
+  });
   await t.test('Company credentials cannot connect to the other database or change membership',async()=>{
    const rowA=await binding(pool,a),rowB=await binding(pool,b);assert.notEqual(rowA.database_name,rowB.database_name);
    const foreign=new URL(process.env.TEST_DATABASE_URL);foreign.pathname='/'+rowB.database_name;foreign.username=rowA.runtime_role;foreign.password=rowA.runtime_password;
    const client=new pg.Client({connectionString:foreign.toString()});await assert.rejects(client.connect(),/permission denied/);await client.end();
-   await databases.withRuntime(rowA,async db=>{assert.equal((await db.query('SELECT subject FROM members')).rows[0].subject,a.subject);await assert.rejects(db.query("UPDATE members SET active=false"),/permission denied/);});
+   await databases.withRuntime(rowA,async db=>{assert.equal((await db.query('SELECT subject FROM members WHERE issuer=$1 AND subject=$2',[a.issuer,a.subject])).rows[0].subject,a.subject);await assert.rejects(db.query("UPDATE members SET active=false"),/permission denied/);});
   });
   await t.test('runtime connections admit five callers, queue the sixth, and recover after errors',async()=>{
    const instance=await binding(pool,a),releases=[];let entered=0;
@@ -173,7 +214,7 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
    assert.equal((await pool.query("SELECT count(*)::int AS n FROM audit WHERE action='csrf.rejected' AND subject='verified-admin'")).rows[0].n,1);
    const operationId=randomUUID(),response=await request('/api/v1/instances',{method:'POST',headers:{cookie:authCookie,origin,'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:JSON.stringify({companyName:'Verified Company',operationId})});assert.equal(response.status,202);
    await app.locals.drain();const workspace=await request('/api/v1/workspace',{headers:{cookie:authCookie}}),workspaceBody=await workspace.json();
-   assert.equal(workspaceBody.companyName,'Verified Company');assert.equal(workspaceBody.role,'company_admin');assert.equal(workspaceBody.currentSection.path,'/workspace/overview');assert.deepEqual(workspaceBody.destinations.map(item=>item.path),['/workspace/overview','/workspace/my-requests','/workspace/administration']);
+   assert.equal(workspaceBody.companyName,'Verified Company');assert.equal(workspaceBody.role,'company_admin');assert.equal(workspaceBody.currentSection.path,'/workspace/overview');assert.deepEqual(workspaceBody.destinations.map(item=>item.path),['/workspace/overview','/workspace/my-requests','/workspace/administration','/workspace/audit-logs']);
    const resumed=await signIn('verified-admin',{},false,'/workspace/administration');assert.equal(resumed.response.headers.get('location'),'/workspace/administration');authCookie=resumed.cookie;
    assert.equal((await(await request('/api/v1/session',{headers:{cookie:authCookie}})).json()).setupDraftScope,setupDraftScope);
    const deepWorkspace=await(await request('/api/v1/workspace?destination='+encodeURIComponent('/workspace/administration'),{headers:{cookie:authCookie}})).json();assert.equal(deepWorkspace.currentSection.key,'administration');
@@ -194,10 +235,15 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
    try {
     const backupMember=randomUUID(),backupRole=randomUUID();await companyAdmin.query("INSERT INTO members(id,issuer,subject,role,recovery_enabled) VALUES($1,'integration','backup-admin','employee',true)",[backupMember]);await companyAdmin.query("INSERT INTO roles(id,name,built_in) VALUES($1,'Recovery administrator',false)",[backupRole]);await companyAdmin.query("INSERT INTO role_permissions(role_id,permission_key) VALUES($1,'company:admin')",[backupRole]);await companyAdmin.query('INSERT INTO member_roles(member_id,role_id) VALUES($1,$2)',[backupMember,backupRole]);
     const builtIn=(await companyAdmin.query("SELECT id,version FROM roles WHERE key='company_admin'")).rows[0];await databases.withAdmin(own,db=>replaceRoleGrants(db,{actorId:backupMember,roleId:builtIn.id,version:builtIn.version,grants:['workspace:view','requests:own','audit:view']}));
-    const revoked=await request('/api/v1/workspace?destination='+encodeURIComponent('/workspace/administration'),{headers:{cookie:authCookie}});assert.equal(revoked.status,403);assert.equal((await revoked.json()).fields.safeLanding,'/workspace/my-requests');
+    const revoked=await request('/api/v1/workspace?destination='+encodeURIComponent('/workspace/administration'),{headers:{cookie:authCookie}});assert.equal(revoked.status,403);assert.equal((await revoked.json()).fields.safeLanding,'/workspace/overview');
     assert.equal((await pool.query("SELECT count(*)::int AS n FROM audit WHERE action='destination.open' AND subject='verified-admin'")).rows[0].n,1);
-    const ownWork=await(await request('/api/v1/workspace',{headers:{cookie:authCookie}})).json();assert.deepEqual(ownWork.destinations.map(item=>item.key),['my-requests']);assert.equal(ownWork.currentSection.key,'my-requests');
-    await databases.withAdmin(own,db=>replaceRoleGrants(db,{actorId:backupMember,roleId:builtIn.id,version:builtIn.version+1,grants:['workspace:view','requests:own','company:admin','audit:view']}));
+    const ownWork=await(await request('/api/v1/workspace',{headers:{cookie:authCookie}})).json();assert.deepEqual(ownWork.destinations.map(item=>item.key),['overview','my-requests','audit-logs']);assert.equal(ownWork.currentSection.key,'overview');
+    assert.equal((await request('/api/v1/audit-logs',{headers:{cookie:authCookie}})).status,200);
+    const memberVersion=(await companyAdmin.query('SELECT version FROM members WHERE id=$1',[own.id])).rows[0].version;
+    await databases.withAdmin(own,db=>replaceRoleGrants(db,{actorId:backupMember,roleId:builtIn.id,version:builtIn.version+1,grants:['workspace:view','requests:own']}));
+    assert.equal((await companyAdmin.query('SELECT version FROM members WHERE id=$1',[own.id])).rows[0].version,memberVersion+1);
+    for(const path of ['/api/v1/audit-logs','/api/v1/audit-logs/recent','/api/v1/workspace?destination=/workspace/audit-logs'])assert.equal((await request(path,{headers:{cookie:authCookie}})).status,403,path);
+    await databases.withAdmin(own,db=>replaceRoleGrants(db,{actorId:backupMember,roleId:builtIn.id,version:builtIn.version+2,grants:['workspace:view','requests:own','company:admin','audit:view']}));
     await companyAdmin.query('UPDATE members SET active=false');assert.equal((await request('/api/v1/session',{headers:{cookie:authCookie}})).status,403);await companyAdmin.query('UPDATE members SET active=true');
    }finally{await companyAdmin.end();}
    const issued=execFileSync(process.execPath,['server/platform/recover-local.js','verified-admin'],{env:{...process.env,CATALOG_URL:url.toString(),PROVISIONER_URL:process.env.TEST_DATABASE_URL,APP_ORIGIN:origin,OIDC_ISSUER:fixture.issuer,LOCAL_RECOVERY_VERIFIED:'yes'},encoding:'utf8'}),proof=issued.match(/Recovery code \(shown once\): (\S+)/)?.[1];assert.ok(proof);

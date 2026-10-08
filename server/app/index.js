@@ -6,11 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { catalogPool,migrateCatalog,binding } from '../platform/catalog.js';
 import { CompanyDatabases } from '../platform/company-db.js';
 import { Provisioning,publicInstance } from '../platform/provisioning.js';
-import { audit } from '../platform/audit.js';
+import { bestEffortAudit as audit } from '../platform/audit.js';
+import {readAuditLogs} from './audit-log.js';
 import { Sessions,cookieOptions } from './session.js';
 import { createIdentity } from './identity.js';
 import { rejectRouting,instanceContext } from './instance-context.js';
-import { authorizeDestination,resolveSignInDestination } from './authorization.js';
+import { authorizeDestination,resolveSignInDestination,requirePermission } from './authorization.js';
 import { ApiError } from './errors.js';
 import {createRecovery} from './recovery.js';
 import {localRecoveryProvider} from '../platform/local-recovery-provider.js';
@@ -26,13 +27,18 @@ export async function resolveIdentityDestination(pool,databases,actor,path,provi
 }
 export function createApp({pool,databases,identity,sessions,origin,recovery}) {
  const app=express(), provisioning=new Provisioning(pool,databases), jobs=new Set();
- const administrationContext=async(req,action)=>{const context=req.instanceContext||await instanceContext(pool,databases,req.session);try{requireCompanyAdmin(context.member);}catch(error){await audit(pool,req.session,context.instance.id,action,'denied');throw error;}return context;};
+ const administrationContext=async(req,action)=>{const context=req.instanceContext||await instanceContext(pool,databases,req.session);try{requireCompanyAdmin(context.member);}catch(error){await audit(pool,req.session,context.instance.id,action,'denied',{reason:error.code});throw error;}return context;};
+ const administrationDb=async(req,context,action,mode,run)=>{
+  let entered=false;
+  try {return await databases[mode](context.instance,db=>{entered=true;return run(db);});}
+  catch(error){if(!entered)await audit(pool,req.session,context.instance.id,action,'failed',{reason:error?.code||'SERVICE_UNAVAILABLE'});throw error;}
+ };
  app.disable('x-powered-by');
  app.use((req,res,next)=>{res.set({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});next();});
  app.use(express.json({limit:'8kb'}));
  app.get('/api/v1/identity/start',async(req,res)=>identity.start(req,res));
  app.get('/api/v1/identity/callback',async(req,res)=>{try{await identity.callback(req,res);}catch(error){
-  try { const actor=error?.identity;if(actor){const own=await binding(pool,actor);await audit(pool,actor,own?.id,'oidc.callback','denied');} } catch {}
+  try { const actor=error?.identity;if(actor){const own=await binding(pool,actor);await audit(pool,actor,own?.id,'oidc.callback','denied',{reason:error.code});} } catch {}
   res.redirect('/?authError='+encodeURIComponent(error instanceof ApiError?error.code:'SERVICE_UNAVAILABLE'));
  }});
  app.get('/api/v1/health',(_req,res)=>res.json({status:'ok'}));
@@ -50,7 +56,7 @@ export function createApp({pool,databases,identity,sessions,origin,recovery}) {
   if(!['GET','HEAD','OPTIONS'].includes(req.method)) {
    try { sessions.csrf(req,req.session,origin); }
    catch(error) {
-    if(error instanceof ApiError&&error.code==='CSRF_REJECTED') await audit(pool,req.session,own?.id,'csrf.rejected','denied');
+    if(error instanceof ApiError&&error.code==='CSRF_REJECTED') await audit(pool,req.session,own?.id,'csrf.rejected','denied',{reason:error.code});
     throw error;
    }
   }
@@ -62,16 +68,15 @@ export function createApp({pool,databases,identity,sessions,origin,recovery}) {
   const work=provisioning.resume(identity,operationId).catch(error=>console.error('Provisioning job failed before a stable result was recorded.',{code:error?.code||'UNEXPECTED'})).finally(()=>jobs.delete(work)); jobs.add(work);
  };
  app.post('/api/v1/instances',async(req,res)=>{
-  if(Object.keys(req.body||{}).some(key=>!['companyName','operationId'].includes(key))) throw new ApiError('INVALID_FIELDS');
-  const result=await provisioning.create(req.session,req.body?.companyName,req.body?.operationId);
+  const invalid=!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>!['companyName','operationId'].includes(key));
+  const result=await provisioning.create(req.session,req.body?.companyName,req.body?.operationId,invalid);
   schedule(req.session,result.operationId);res.status(result.state==='active'?200:202).json(result);
  });
  app.get('/api/v1/instance/status',async(req,res)=>res.json({instance:publicInstance(await binding(pool,req.session))}));
  app.post('/api/v1/instance/retry',async(req,res)=>{
-  if(!req.body||typeof req.body!=='object'||Array.isArray(req.body)) throw new ApiError('INVALID_FIELDS');
   const row=await binding(pool,req.session);
-  if(!row||row.operation_id!==req.body?.operationId) throw new ApiError('ACCESS_DENIED',403);
-  if(Object.keys(req.body).some(key=>key!=='operationId')) throw new ApiError('INVALID_FIELDS');
+  if(!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>key!=='operationId')){await audit(pool,req.session,row?.id,'company.provision','denied',{reason:'INVALID_FIELDS'});throw new ApiError('INVALID_FIELDS');}
+  if(!row||row.operation_id!==req.body?.operationId){await audit(pool,req.session,row?.id,'company.provision','denied',{reason:'ACCESS_DENIED'});throw new ApiError('ACCESS_DENIED',403);}
   schedule(req.session,row.operation_id);res.status(202).json(publicInstance(row));
  });
  app.get('/api/v1/workspace',async(req,res)=>{
@@ -80,48 +85,53 @@ export function createApp({pool,databases,identity,sessions,origin,recovery}) {
   const requested=typeof req.query.destination==='string'?req.query.destination:undefined;
   let authorized;
   try { authorized=authorizeDestination(member,requested); }
-  catch(error) { if(error instanceof ApiError&&error.code==='ACCESS_DENIED')await audit(pool,req.session,instance.id,'destination.open','denied');throw error; }
+  catch(error) { if(error instanceof ApiError&&error.code==='ACCESS_DENIED')await audit(pool,req.session,instance.id,'destination.open','denied',{reason:error.code});throw error; }
   const draftScope=createHash('sha256').update(instance.id+'\0'+member.id).digest('hex');
   res.json({companyName:instance.company_name,role:member.role,draftScope,currentSection:authorized.current,destinations:authorized.destinations,empty:true});
  });
  app.post('/api/v1/invitations/accept',async(req,res)=>{
-  if(!req.body||Object.keys(req.body).some(key=>key!=='continuation'))throw new ApiError('INVITATION_INVALID',403);
-  res.json(await acceptInvitation({catalog:pool,databases,identity:{issuer:req.session.issuer,subject:req.session.subject,email:req.session.verified_email},continuation:req.body.continuation}));
+  const invalid=!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>key!=='continuation');
+  res.json(await acceptInvitation({catalog:pool,databases,identity:{issuer:req.session.issuer,subject:req.session.subject,email:req.session.verified_email},continuation:req.body?.continuation,_invalidRequest:invalid}));
+ });
+ app.get(['/api/v1/audit-logs','/api/v1/audit-logs/recent'],async(req,res)=>{
+  const context=req.instanceContext||await instanceContext(pool,databases,req.session);
+  try {requirePermission(context.member,'audit:view');}catch(error){await audit(pool,req.session,context.instance.id,'audit.read','denied',{reason:error.code});throw error;}
+  res.json(await databases.withRuntime(context.instance,db=>readAuditLogs({catalog:pool,db,instance:context.instance,query:req.query,recent:req.path.endsWith('/recent')})));
  });
  app.get('/api/v1/administration/members',async(req,res)=>{
   const context=await administrationContext(req,'administration.members-list');
-  res.json(await databases.withRuntime(context.instance,listCompanyMembers));
+  res.json(await administrationDb(req,context,'administration.members-list','withRuntime',listCompanyMembers));
  });
  app.get('/api/v1/administration/roles',async(req,res)=>{
   const context=await administrationContext(req,'administration.roles-list');
-  res.json({...await databases.withRuntime(context.instance,listRoleAdministration),currentMemberId:context.member.id});
+  res.json({...await administrationDb(req,context,'administration.roles-list','withRuntime',listRoleAdministration),currentMemberId:context.member.id});
  });
  app.post('/api/v1/administration/roles',async(req,res)=>{
   const context=await administrationContext(req,'administration.role-create');
   const invalid=!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>!['name','grants'].includes(key));
-  res.status(201).json(await databases.withAdmin(context.instance,db=>createCustomRole(db,{...req.body,actorId:context.member.id,_invalidRequest:invalid})));
+  res.status(201).json(await administrationDb(req,context,'administration.role-create','withAdmin',db=>createCustomRole(db,{...req.body,actorId:context.member.id,_invalidRequest:invalid})));
  });
  app.put('/api/v1/administration/roles/:roleId/grants',async(req,res)=>{
   const context=await administrationContext(req,'administration.role-grants-replace');
   const invalid=!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>!['version','grants'].includes(key));
-  res.json(await databases.withAdmin(context.instance,db=>replaceRoleGrants(db,{...req.body,actorId:context.member.id,roleId:req.params.roleId,_invalidRequest:invalid})));
+  res.json(await administrationDb(req,context,'administration.role-grants-replace','withAdmin',db=>replaceRoleGrants(db,{...req.body,actorId:context.member.id,roleId:req.params.roleId,_invalidRequest:invalid})));
  });
  app.put('/api/v1/administration/members/:memberId/roles',async(req,res)=>{
   const context=await administrationContext(req,'administration.member-roles-replace');
   const invalid=!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>!['version','roleIds'].includes(key));
-  res.json(await databases.withAdmin(context.instance,db=>replaceMemberRoles(db,{...req.body,actorId:context.member.id,targetId:req.params.memberId,_invalidRequest:invalid})));
+  res.json(await administrationDb(req,context,'administration.member-roles-replace','withAdmin',db=>replaceMemberRoles(db,{...req.body,actorId:context.member.id,targetId:req.params.memberId,_invalidRequest:invalid})));
  });
  app.post('/api/v1/administration/invitations',async(req,res)=>{
   const context=await administrationContext(req,'administration.invitation-issue');
-  if(!req.body||Object.keys(req.body).some(key=>!['displayName','email','operationId'].includes(key)))throw new ApiError('INVALID_FIELDS');
-  const result=await databases.withAdmin(context.instance,db=>issueInvitation({db,catalog:pool,instance:context.instance,actorId:context.member.id,...req.body}));
+  const invalid=!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>!['displayName','email','operationId'].includes(key));
+  const result=await administrationDb(req,context,'administration.invitation-issue','withAdmin',db=>issueInvitation({...req.body,db,catalog:pool,instance:context.instance,actorId:context.member.id,_invalidRequest:invalid}));
   const acceptanceLink=result.acceptanceToken?origin+'/accept?token='+encodeURIComponent(result.acceptanceToken):undefined;
   const {acceptanceToken,...publicResult}=result;res.status(201).json({...publicResult,acceptanceLink});
  });
  app.post('/api/v1/administration/members/:memberId/deactivate',async(req,res)=>{
   const context=await administrationContext(req,'administration.member-deactivate');
-  if(!req.body||Object.keys(req.body).some(key=>key!=='version'))throw new ApiError('INVALID_FIELDS');
-  res.json(await databases.withAdmin(context.instance,db=>deactivateMember({db,catalog:pool,actorId:context.member.id,targetId:req.params.memberId,version:req.body.version})));
+  const invalid=!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>key!=='version');
+  res.json(await administrationDb(req,context,'administration.member-deactivate','withAdmin',db=>deactivateMember({db,catalog:pool,actorId:context.member.id,targetId:req.params.memberId,version:req.body?.version,_invalidRequest:invalid})));
  });
  app.use('/api/v1',()=>{throw new ApiError('NOT_FOUND',404);});
  app.use(express.static(fileURLToPath(new URL('../../dist',import.meta.url))));
@@ -129,7 +139,7 @@ export function createApp({pool,databases,identity,sessions,origin,recovery}) {
  app.get('/',sendApp);
  app.get('/recover',sendApp);
  app.get('/accept',sendApp);
- app.get(['/workspace/overview','/workspace/my-requests','/workspace/administration'],sendApp);
+ app.get(['/workspace/overview','/workspace/my-requests','/workspace/administration','/workspace/audit-logs'],sendApp);
  app.get('/workspace/:section',(_req,res)=>res.redirect('/?authError=ACCESS_DENIED'));
  app.use((error,req,res,_next)=>{const malformed=error instanceof SyntaxError&&error.status===400&&'body' in error,tooLarge=error?.type==='entity.too.large',known=error instanceof ApiError;
   res.status(malformed||tooLarge?400:error.status||500).json({code:malformed?'INVALID_JSON':tooLarge?'PAYLOAD_TOO_LARGE':known?error.code:'SERVICE_UNAVAILABLE',fields:known?error.fields:undefined,committed:known?error.committed:malformed||tooLarge?false:'unknown',retryable:known?error.retryable:!malformed&&!tooLarge});

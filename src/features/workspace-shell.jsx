@@ -3,6 +3,7 @@ import {Box,LogOut,Menu,X} from 'lucide-react';
 import {persistSafeDraft,readSafeDraft} from '../lib/safe-draft';
 import AdministrationMembers from './administration-members';
 import AdministrationRoles from './administration-roles';
+import AuditLogs from './audit-logs';
 
 export default function WorkspaceShell({workspace,busy,onNavigate,onLogout,notice,error,apiClient}) {
  const [drawerOpen,setDrawerOpen]=useState(false),[mobile,setMobile]=useState(()=>globalThis.matchMedia?.('(max-width: 650px)').matches||false),[draft,setDraft]=useState(()=>readSafeDraft(workspace.draftScope).workspaceNote||''),[announcement,setAnnouncement]=useState('');
@@ -33,7 +34,7 @@ export default function WorkspaceShell({workspace,busy,onNavigate,onLogout,notic
     <p className="section-eyebrow">{workspace.companyName}</p>
     <h1>{workspace.currentSection.label}</h1>
     <p className="section-intro">You are signed in to your permitted Company workspace.</p>
-    {workspace.currentSection.key==='administration'?<div className="administration-stack"><AdministrationMembers apiClient={apiClient}/><AdministrationRoles apiClient={apiClient} onNavigate={onNavigate}/></div>:<section className="workspace-empty" aria-labelledby="workspace-empty-title">
+    {workspace.currentSection.key==='audit-logs'?<AuditLogs apiClient={apiClient}/>:workspace.currentSection.key==='administration'?<div className="administration-stack"><AdministrationMembers apiClient={apiClient}/><AdministrationRoles apiClient={apiClient} onNavigate={onNavigate}/></div>:<section className="workspace-empty" aria-labelledby="workspace-empty-title">
      <h2 id="workspace-empty-title">No records here yet</h2>
      <p>This section is ready for Company data in a later story.</p>
     </section>}
