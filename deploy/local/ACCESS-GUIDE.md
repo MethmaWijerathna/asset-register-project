@@ -22,6 +22,8 @@ Check the containers:
 docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml ps
 ```
 
+`migrate` should exit successfully, while `postgres`, `keycloak`, `api`, and `worker` should report healthy. Liveness is `GET https://localhost:3443/api/v1/health`; readiness is `GET https://localhost:3443/api/v1/ready`. A readiness failure names only the safe failing stage and, for a Company migration, its Instance ID.
+
 After source-code changes, rebuild and restart:
 
 ```powershell
@@ -90,6 +92,15 @@ Follow API logs:
 docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml logs -f api
 ```
 
+Follow migration and durable provisioning logs:
+
+```powershell
+docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml logs -f migrate worker
+docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml exec postgres psql -U postgres -d assetflow_catalog -c "SELECT instance_id,state,attempts,max_attempts,last_error_code,updated_at FROM provisioning_jobs ORDER BY updated_at DESC;"
+```
+
+Job rows contain only an Instance ID and safe failure code. After repairing PostgreSQL, certificates, or another dependency, sign in as the original administrator and use **Retry setup**; this requeues the same allocation. Do not edit database locators, paste credentials into logs, or delete the volume.
+
 Follow Keycloak logs:
 
 ```powershell
@@ -102,6 +113,8 @@ Stop the local services:
 docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml down
 ```
 
+This stops leasing new work, allows the worker's current lease to finish, and retains `postgres-data`. Never add `--volumes` during normal shutdown or repair.
+
 ## Common access problems
 
 - **Invalid continuation:** refresh the application and confirm the API container was rebuilt after the root-continuation fix.
@@ -109,6 +122,8 @@ docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml down
 - **Wrong credentials:** the Keycloak installer account is for `/admin`; the AssetFlow application uses a user from the `assetflow` realm.
 - **Certificate warning:** trust the local development certificate or proceed only when you recognize this local installation.
 - **Service unavailable:** check `docker compose ... ps` and then inspect the API and Keycloak logs.
+- **Migration gate failed:** inspect `migrate` logs for the catalog or safe Company Instance stage, repair that stage, and run `up -d` again. There is no automatic destructive rollback.
+- **Provisioning exhausted retries:** inspect `provisioning_jobs`, repair the dependency, then use **Retry setup** to requeue the same Instance.
 
 ## Verification commands
 
@@ -119,3 +134,9 @@ npm run build
 ```
 
 The PostgreSQL integration and real Keycloak suites require the configured Docker test environment described in `deploy/local/README.md`.
+
+## Offline and upgrade rehearsal
+
+While online, build the application image and pull the pinned PostgreSQL and Keycloak images. Disconnect external networking while retaining localhost and Docker networking, then restart the bundle. Confirm local sign-in, existing Company records, Audit Logs, and a new provisioning job all work. Restart `api` and `worker` during provisioning and confirm the same Instance completes once.
+
+Before an upgrade, back up according to local policy. Rebuild and start without removing volumes, verify `migrate` completes, confirm `/api/v1/ready`, and check existing records. To rehearse a failure, use a disposable copy: make a Company migration fail, confirm API/worker readiness stays blocked with a safe stage, restore the valid migration, and rerun successfully. Never test failure by deleting `postgres-data`.

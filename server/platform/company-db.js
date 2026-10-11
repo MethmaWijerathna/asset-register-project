@@ -4,6 +4,7 @@ const identifier = name => { if (!/^af_[a-f0-9]{32}(_run)?$/.test(name)) throw n
 const literal = value => `'${value.replaceAll("'", "''")}'`;
 export class CompanyDatabases {
  constructor(adminUrl) { this.adminUrl=adminUrl; this.admin=new pg.Pool({connectionString:adminUrl,max:2}); this.runtimeCount=0; this.runtimeWaiters=[];this.migrations=new Map(); }
+ async ping() { await this.admin.query('SELECT 1'); }
  async applyMigrations(pool,role) {
   await pool.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
   await pool.query(await migration('company/001-administration.sql'));

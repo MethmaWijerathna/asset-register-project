@@ -3,9 +3,11 @@ import https from 'node:https';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { catalogPool,migrateCatalog,binding } from '../platform/catalog.js';
+import { catalogPool,binding } from '../platform/catalog.js';
 import { CompanyDatabases } from '../platform/company-db.js';
 import { Provisioning,publicInstance } from '../platform/provisioning.js';
+import {ProvisioningJobs} from '../platform/jobs.js';
+import {Readiness,probeIdentity} from '../platform/readiness.js';
 import { bestEffortAudit as audit } from '../platform/audit.js';
 import {readAuditLogs} from './audit-log.js';
 import { Sessions,cookieOptions } from './session.js';
@@ -25,8 +27,8 @@ export async function resolveIdentityDestination(pool,databases,actor,path,provi
  }
  return resolveSignInDestination(pool,databases,actor,path,providerType);
 }
-export function createApp({pool,databases,identity,sessions,origin,recovery}) {
- const app=express(), provisioning=new Provisioning(pool,databases), jobs=new Set();
+export function createApp({pool,databases,identity,sessions,origin,recovery,provisioningJobs,readiness}) {
+ const app=express(), provisioning=new Provisioning(pool,databases,provisioningJobs);
  const administrationContext=async(req,action)=>{const context=req.instanceContext||await instanceContext(pool,databases,req.session);try{requireCompanyAdmin(context.member);}catch(error){await audit(pool,req.session,context.instance.id,action,'denied',{reason:error.code});throw error;}return context;};
  const administrationDb=async(req,context,action,mode,run)=>{
   let entered=false;
@@ -42,6 +44,7 @@ export function createApp({pool,databases,identity,sessions,origin,recovery}) {
   res.redirect('/?authError='+encodeURIComponent(error instanceof ApiError?error.code:'SERVICE_UNAVAILABLE'));
  }});
  app.get('/api/v1/health',(_req,res)=>res.json({status:'ok'}));
+ app.get('/api/v1/ready',async(_req,res)=>{const status=readiness?await readiness.status():{status:'ready'};res.status(status.status==='ready'?200:503).json(status);});
  app.get('/api/v1/recovery/config',(_req,res)=>res.json(recovery?.config()||{providerType:'local',recoveryMode:'unavailable'}));
  app.post('/api/v1/recovery/complete',async(req,res)=>{if(!recovery)throw new ApiError('LOCAL_RECOVERY_UNAVAILABLE',409);res.json(await recovery.complete(req));});
  app.post('/api/v1/invitations/prepare',async(req,res)=>{
@@ -64,20 +67,18 @@ export function createApp({pool,databases,identity,sessions,origin,recovery}) {
  });
  app.get('/api/v1/session',async(req,res)=>res.json({authenticated:true,csrfToken:req.session.csrf,setupDraftScope:createHash('sha256').update('setup\0'+req.session.issuer+'\0'+req.session.subject).digest('hex'),instance:publicInstance(await binding(pool,req.session))}));
  app.post('/api/v1/identity/logout',async(req,res)=>{await sessions.remove(req);res.clearCookie('__Host-af-session',cookieOptions);res.json({committed:true});});
- const schedule=(identity,operationId)=>{
-  const work=provisioning.resume(identity,operationId).catch(error=>console.error('Provisioning job failed before a stable result was recorded.',{code:error?.code||'UNEXPECTED'})).finally(()=>jobs.delete(work)); jobs.add(work);
- };
  app.post('/api/v1/instances',async(req,res)=>{
   const invalid=!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>!['companyName','operationId'].includes(key));
   const result=await provisioning.create(req.session,req.body?.companyName,req.body?.operationId,invalid);
-  schedule(req.session,result.operationId);res.status(result.state==='active'?200:202).json(result);
+  res.status(result.state==='active'?200:202).json(result);
  });
  app.get('/api/v1/instance/status',async(req,res)=>res.json({instance:publicInstance(await binding(pool,req.session))}));
  app.post('/api/v1/instance/retry',async(req,res)=>{
   const row=await binding(pool,req.session);
   if(!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).some(key=>key!=='operationId')){await audit(pool,req.session,row?.id,'company.provision','denied',{reason:'INVALID_FIELDS'});throw new ApiError('INVALID_FIELDS');}
   if(!row||row.operation_id!==req.body?.operationId){await audit(pool,req.session,row?.id,'company.provision','denied',{reason:'ACCESS_DENIED'});throw new ApiError('ACCESS_DENIED',403);}
-  schedule(req.session,row.operation_id);res.status(202).json(publicInstance(row));
+  if(!provisioningJobs)throw new ApiError('SERVICE_UNAVAILABLE',503);
+  await provisioningJobs.retry(row.id);res.status(202).json(publicInstance(row));
  });
  app.get('/api/v1/workspace',async(req,res)=>{
   const {instance,member}=req.instanceContext||await instanceContext(pool,databases,req.session);
@@ -144,7 +145,7 @@ export function createApp({pool,databases,identity,sessions,origin,recovery}) {
  app.use((error,req,res,_next)=>{const malformed=error instanceof SyntaxError&&error.status===400&&'body' in error,tooLarge=error?.type==='entity.too.large',known=error instanceof ApiError;
   res.status(malformed||tooLarge?400:error.status||500).json({code:malformed?'INVALID_JSON':tooLarge?'PAYLOAD_TOO_LARGE':known?error.code:'SERVICE_UNAVAILABLE',fields:known?error.fields:undefined,committed:known?error.committed:malformed||tooLarge?false:'unknown',retryable:known?error.retryable:!malformed&&!tooLarge});
  });
- app.locals.drain=()=>Promise.allSettled([...jobs]);
+ app.locals.drain=async()=>{};
  return app;
 }
 export function createRecoveryFromEnvironment(env,pool) {
@@ -163,13 +164,15 @@ export async function main() {
  if(Number(process.versions.node.split('.')[0])!==24) throw new Error('Node.js 24 is required.');
  for(const name of ['CATALOG_URL','PROVISIONER_URL','APP_ORIGIN','OIDC_ISSUER','OIDC_CLIENT_ID','OIDC_CLIENT_SECRET','TLS_CERT','TLS_KEY']) if(!process.env[name]) throw new Error(`Missing ${name}`);
  const env=process.env,pool=catalogPool(env.CATALOG_URL),databases=new CompanyDatabases(env.PROVISIONER_URL);
- await migrateCatalog(pool);
+ const identityCheck=()=>probeIdentity(env.OIDC_ISSUER);
+ const readiness=new Readiness({catalog:pool,databases,identityCheck});await readiness.migrate();
  const sessions=new Sessions(pool), providerType=env.OIDC_PROVIDER_TYPE||'local';
  const identity=await createIdentity({issuer:env.OIDC_ISSUER,clientId:env.OIDC_CLIENT_ID,clientSecret:env.OIDC_CLIENT_SECRET,origin:env.APP_ORIGIN,providerType},pool,sessions,{resolveContinuation:(actor,path)=>resolveIdentityDestination(pool,databases,actor,path,providerType)});
  const recovery=createRecoveryFromEnvironment(env,pool);
- const app=createApp({pool,databases,sessions,identity,origin:env.APP_ORIGIN,recovery});
+ const provisioningJobs=new ProvisioningJobs(pool);
+ const app=createApp({pool,databases,sessions,identity,origin:env.APP_ORIGIN,recovery,provisioningJobs,readiness});
  const server=https.createServer({cert:await readFile(env.TLS_CERT),key:await readFile(env.TLS_KEY)},app).listen(Number(env.PORT||3443),env.HOST||'127.0.0.1');
  for(const signal of ['SIGTERM','SIGINT']) process.on(signal,()=>server.close(async()=>{await app.locals.drain();await databases.close();await pool.end();process.exit(0);}));
  return server;
 }
-if(process.argv[1]===fileURLToPath(import.meta.url)) main().catch(()=>{console.error('API startup failed. Check required configuration, TLS, database, and local identity availability.');process.exitCode=1;});
+if(process.argv[1]===fileURLToPath(import.meta.url)) main().catch(error=>{console.error('API startup failed.',{stage:error?.stage||'configuration',instanceId:error?.instanceId});process.exitCode=1;});

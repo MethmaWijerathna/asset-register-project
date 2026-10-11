@@ -28,6 +28,9 @@ services:
       KC_HOSTNAME: https://localhost:8443
       KC_HTTPS_CERTIFICATE_FILE: /certs/local.crt
       KC_HTTPS_CERTIFICATE_KEY_FILE: /certs/local.key
+      KC_HEALTH_ENABLED: "true"
+      # Port 9000 is not published; plain HTTP lets the in-container readiness probe run without an HTTP client.
+      KC_HTTP_MANAGEMENT_SCHEME: http
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?Set OIDC_CLIENT_SECRET}
       OIDC_RECOVERY_CLIENT_SECRET: ${OIDC_RECOVERY_CLIENT_SECRET:?Set OIDC_RECOVERY_CLIENT_SECRET}
     ports: ["127.0.0.1:8443:8443", "127.0.0.1:3443:3443"]
@@ -36,8 +39,23 @@ services:
       - ./realm.json:/opt/keycloak/data/import/assetflow-realm.json:ro
     depends_on:
       postgres: {condition: service_healthy}
-  api:
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9000; printf \"GET /health/ready HTTP/1.0\\r\\n\\r\\n\" >&3; grep -q \"200 OK\" <&3'"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+  migrate:
+    image: assetflow-local-app
     build: {context: ../.., dockerfile: deploy/local/Dockerfile}
+    command: ["node", "server/platform/migrate.js"]
+    environment:
+      CATALOG_URL: postgresql://catalog:${CATALOG_PASSWORD}@postgres:5432/assetflow_catalog
+      PROVISIONER_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/postgres
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: "no"
+  api:
+    image: assetflow-local-app
     environment:
       CATALOG_URL: postgresql://catalog:${CATALOG_PASSWORD}@postgres:5432/assetflow_catalog
       PROVISIONER_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/postgres
@@ -55,8 +73,35 @@ services:
     network_mode: service:keycloak
     volumes: ["./certs:/certs:ro"]
     depends_on:
-      postgres: {condition: service_healthy}
-      keycloak: {condition: service_started}
+      migrate: {condition: service_completed_successfully}
+      keycloak: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('https://localhost:3443/api/v1/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
     restart: on-failure
+  worker:
+    image: assetflow-local-app
+    command: ["node", "server/worker/index.js"]
+    environment:
+      CATALOG_URL: postgresql://catalog:${CATALOG_PASSWORD}@postgres:5432/assetflow_catalog
+      PROVISIONER_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/postgres
+      OIDC_ISSUER: https://localhost:8443/realms/assetflow
+      TLS_CERT: /certs/local.crt
+      TLS_KEY: /certs/local.key
+      NODE_EXTRA_CA_CERTS: /certs/local.crt
+    network_mode: service:keycloak
+    volumes: ["./certs:/certs:ro"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      keycloak: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('https://localhost:3444/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: on-failure
+    stop_grace_period: 2m
 volumes:
   postgres-data:

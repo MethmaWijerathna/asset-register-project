@@ -75,11 +75,13 @@ openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 30 \
 
 Trust only the public certificate using your normal local process. Never commit or distribute the private key, and do not disable TLS verification.
 
-### 3. Start PostgreSQL, Keycloak, and the application
+### 3. Start PostgreSQL, Keycloak, the migration gate, API, and worker
 
 ```sh
 docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml up -d --build
 ```
+
+Compose builds one application image and runs it with separate migration, API, and worker commands. The API and worker become healthy only after PostgreSQL, local identity, the catalog migration, and every active Company migration succeed. Provisioning is stored in PostgreSQL and resumes after an API or worker restart.
 
 Open:
 
@@ -95,13 +97,15 @@ Useful container commands:
 docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml ps
 
 # Follow logs
-docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml logs -f
+docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml logs -f migrate api worker
 
 # Stop the environment without deleting its data
 docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml down
 ```
 
 Do not add `--volumes` to the last command unless you intentionally want to remove the local database volume.
+
+For upgrades, run the same `up -d --build` command and wait for `migrate` to complete before using the site. If migration fails, traffic and worker processing remain blocked; inspect the migration logs, repair the reported stage, and rerun without deleting `postgres-data`.
 
 ## Build and test
 

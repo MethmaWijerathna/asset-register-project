@@ -6,7 +6,7 @@ For application URLs, local sign-in, workspace sections, Keycloak administration
 
 ## Decisions and prerequisites
 
-- Node **24.21.0**, PostgreSQL **17.11**, Keycloak **26.7.3**, Express **5.1.0**, `openid-client` **6.8.1**, and `pg` **8.16.3** are pinned. SQL migrations run at startup (catalog) and before Company access, recording schema version 4.
+- Node **24.21.0**, PostgreSQL **17.11**, Keycloak **26.7.3**, Express **5.1.0**, `openid-client` **6.8.1**, and `pg` **8.16.3** are pinned. SQL migrations run at startup (catalog) and before Company access, recording schema version 6.
 - Keycloak supplies local OIDC authorization-code sign-in with PKCE. The API verifies issuer, audience, signature, state, nonce, and expiry. Provider roles confer no Company permissions. Invitation acceptance additionally requires the exact provider-verified work email named by the Company administrator.
 - An installer verifies a person locally and approves their existing local account with the admin-only `local_approved` attribute. This does **not** assert ownership of an email address. No external identity, email, or cloud service is required after installation.
 - Use the same OIDC adapter for a later hosted provider only after configuring an equivalent protected verification claim. Cloud provider deployment and federation are outside this story.
@@ -35,9 +35,9 @@ Version references: [Node releases](https://github.com/nodejs/node/releases), [P
    docker compose --env-file deploy/local/.env -f deploy/local/compose.yaml up -d --build
    ```
 
-   If an organization-approved HTTPS inspection CA is required for npm, provide its public certificate only as an optional BuildKit secret: `docker build --secret id=npm_ca,src=/path/to/trusted-ca.pem -t assetflow-local-api -f deploy/local/Dockerfile .`, then start Compose with `up -d --no-build`. The build secret is not copied into the image. Do not disable TLS verification.
+   If an organization-approved HTTPS inspection CA is required for npm, provide its public certificate only as an optional BuildKit secret: `docker build --secret id=npm_ca,src=/path/to/trusted-ca.pem -t assetflow-local-app -f deploy/local/Dockerfile .`, then start Compose with `up -d --no-build`. The build secret is not copied into the image. Do not disable TLS verification.
 
-   PostgreSQL initializes two restricted owner roles and databases for the catalog and Keycloak. The Company provisioner uses the local PostgreSQL administrative credential only for allocation/migration; workspace reads use a distinct restricted login for each Company. The API shares Keycloak's network namespace so its exact `https://localhost:8443` issuer works from both browser and API. Both published services bind only to the host loopback interface.
+   PostgreSQL initializes two restricted owner roles and databases for the catalog and Keycloak. One application image runs a one-shot migration gate, the API, and a separate worker. The Company provisioner uses the local PostgreSQL administrative credential only for allocation/migration; workspace reads use a distinct restricted login for each Company. The API and worker share Keycloak's network namespace so its exact `https://localhost:8443` issuer works locally. Both published services bind only to the host loopback interface.
 5. Open `https://localhost:8443/admin`, sign in using the installation admin, and select realm `assetflow`. In **Realm settings → User profile**, add `local_approved` with **admin-only view and edit**, no required constraint, and a single value. Keep unmanaged attributes disabled. Ensure `email`, `firstName`, and `lastName` remain optional for first-admin sign-in and recovery; an invited member must have the invitation's exact email and the installer must mark it verified after local verification. Save. Users must never be able to edit `local_approved` through account/profile pages. Alternatively run `npm run configure:local-identity` with installer-only `KEYCLOAK_ADMIN`, `KEYCLOAK_ADMIN_PASSWORD`, `OIDC_ISSUER`, and the independent `OIDC_RECOVERY_CLIENT_SECRET` environment variable to apply the profile policy and reconcile the recovery service client. Do not give the installer credentials to the request-serving API.
 6. Locally verify the first administrator according to the organization's installation procedure. Create an enabled Keycloak user with a stable username, set `local_approved` to `true`, and assign a temporary strong password. Have the administrator set their own password on first sign-in. Do not delete/recreate this user when recovering access: the immutable Keycloak user ID is the OIDC subject and binding key.
 7. Open `https://localhost:3443`, sign in, name the Company, and submit. A reserved database is initialized and activated, then the empty workspace appears. Record the installation administrator recovery procedure and keep an independently accessible installer account.
@@ -46,7 +46,7 @@ The provider realm imports only on first installation. Editing `realm.json` does
 
 ## Recovery and interrupted setup
 
-For interrupted provisioning, sign in as the original administrator and select **Retry setup** or **Check and resume setup**. The API retains the same operation, identity, and database. A process restart can leave `pending`; the same retry resumes it. No repair path drops a Company database. Operational access remains denied until activation commits.
+For interrupted provisioning, sign in as the original administrator and select **Retry setup** or **Check and resume setup**. The API transactionally stores the Instance reservation and a job containing only its Instance ID. The worker leases that durable row, resolves routing from the catalog, and retries with a bounded backoff; an expired lease is available to another worker after a crash. Exhausted work remains inspectable with a safe failure code, and the same retry resumes it. No repair path drops a Company database. Operational access remains denied until activation commits.
 
 Installer-assisted identity recovery preserves the bound subject and uses a 15-minute, single-use proof:
 
@@ -71,6 +71,7 @@ Host execution requires Node 24 and `CATALOG_URL`, `PROVISIONER_URL`, `APP_ORIGI
 - `GET /api/v1/identity/start?returnTo=/workspace/overview`, `GET /api/v1/identity/callback`: verification handoff with an optional registered relative destination; callback attempts expire after 10 minutes and are consumed even on failure. Set `OIDC_PROVIDER_TYPE=hosted` for a hosted provider; hosted identities must already have an active Company membership.
 - `GET /api/v1/recovery/config`, `POST /api/v1/recovery/complete`: public recovery discovery and installer-proof completion. Completion requires the exact application Origin but intentionally has no session or CSRF token; the single-use proof is its authorization and is never accepted from a URL.
 - `GET /api/v1/session`: server session, CSRF token, and caller's own provisioning status. Sessions rotate on sign-in, expire after 30 minutes, and survive API restart. Cookies are Secure, HttpOnly, SameSite=Lax, and host-only.
+- `GET /api/v1/health`, `GET /api/v1/ready`: liveness is process-only; readiness checks PostgreSQL and local identity after catalog and every active Company migration have succeeded. Diagnostics contain no credentials or database locators.
 - `POST /api/v1/instances`: `{companyName, operationId}`; operation is a UUID idempotency key. Reusing it resumes the existing reservation. An identity cannot create or join a different Company.
 - `GET /api/v1/instance/status`, `POST /api/v1/instance/retry` with `{operationId}`: safe inspection/retry. `reservationCommitted` indicates the durable allocation; `committed` indicates completed activation. Unexpected service errors report `committed: "unknown"`; inspect status before retrying.
 - `GET /api/v1/workspace?destination=/workspace/overview`: caller's active Company, current permitted section, and server-filtered navigation. Active membership and grants are checked on every authenticated API request. No operational asset API is added here.
@@ -97,11 +98,15 @@ On machines whose antivirus intercepts self-signed localhost HTTPS, run tests in
 
 For offline rehearsal, first cache all images and dependencies, then disconnect external network access while retaining localhost/Docker networking. Sign in with a newly approved local test user, create a Company, refresh during pending setup, verify the empty workspace, sign out/in again, restart the API, and repeat. Confirm the same Company and administrator IDs in the local database. Also rehearse invalid Company names, failed/retry presentation, keyboard-only focus/error handling, and phone-width layout. Existing `assetflowAuth` and prototype storage should remain unchanged throughout.
 
-### Recorded verification (2026-09-23)
+For an upgrade, rebuild and start Compose without deleting volumes. The one-shot `migrate` service applies the catalog first and then every active Company before API or worker health can pass. On failure, inspect `docker compose ... logs migrate`; the safe stage and Instance ID identify the repair boundary. Correct the migration or dependency and rerun `up -d`. There is no destructive automatic rollback.
 
-- Unit/rendered suites pass: 20 library tests and 29 UI tests; the server contract suite passes 53 tests.
-- Server/HTTP contract suite and the React production build pass.
-- The schema-v4 PostgreSQL integration and actual Keycloak invitation/deactivation suites are implemented and syntax-checked, but were not executed in this host session because the disposable PostgreSQL/Keycloak environment and required secrets were unavailable. Run both live commands in the configured local test cluster before release.
+After images and npm dependencies are cached, repeat the restart with external networking disabled but localhost and Docker networking intact. Verify local Keycloak sign-in, Administration, Audit Logs, current records, and new provisioning. Restart `api` and `worker` mid-job and confirm the durable lease completes the original Instance without duplicates.
+
+### Recorded verification (2026-10-11)
+
+- Unit/rendered suites pass: 20 library tests and 48 UI tests; the server contract and local-deployment matrix suite passes 91 tests.
+- Server/HTTP contracts, the React production build, and Compose validation against `.env.example` pass.
+- The schema-v6 PostgreSQL integration and actual Keycloak suites are implemented and syntax-checked, but were not executed in this host session because the disposable PostgreSQL/Keycloak endpoints and required test secrets were unavailable. Run both live commands in the configured local test cluster before release.
 - Interactive browser layout rehearsal remains a local operator check because no browser was connected to this verification session.
 
 ## Operational limits

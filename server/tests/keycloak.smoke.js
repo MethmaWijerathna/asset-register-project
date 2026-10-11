@@ -11,6 +11,8 @@ import {createApp,resolveIdentityDestination} from '../app/index.js';
 import {localIdentityAdmin} from '../platform/local-identity-admin.js';
 import {localRecoveryProvider} from '../platform/local-recovery-provider.js';
 import {createRecovery,issueRecoveryProof} from '../app/recovery.js';
+import {ProvisioningJobs} from '../platform/jobs.js';
+import {runWorker} from '../worker/index.js';
 
 // Run only on the disposable local installation. Configures the intended admin-only approval policy.
 const env=process.env;
@@ -22,11 +24,12 @@ await installer.configureRecoveryClient(env.OIDC_RECOVERY_CLIENT_SECRET);
 const admin=new pg.Pool({connectionString:env.TEST_DATABASE_URL});
 const catalogName='af_smoke_'+randomUUID().replaceAll('-','');await admin.query(`CREATE DATABASE "${catalogName}"`);
 const catalogUrl=new URL(env.TEST_DATABASE_URL);catalogUrl.pathname='/'+catalogName;
-const pool=catalogPool(catalogUrl.toString()),databases=new CompanyDatabases(env.TEST_DATABASE_URL),users=[];let server,app;
+const pool=catalogPool(catalogUrl.toString()),databases=new CompanyDatabases(env.TEST_DATABASE_URL),users=[];let server,app,workerWork;const workerAbort=new AbortController();
 try {
- await migrateCatalog(pool);const sessions=new Sessions(pool),identity=await createIdentity({issuer,clientId:'assetflow',clientSecret:env.OIDC_CLIENT_SECRET,origin},pool,sessions,{resolveContinuation:(actor,path)=>resolveIdentityDestination(pool,databases,actor,path,'local')});
+ await migrateCatalog(pool);const jobs=new ProvisioningJobs(pool),sessions=new Sessions(pool),identity=await createIdentity({issuer,clientId:'assetflow',clientSecret:env.OIDC_CLIENT_SECRET,origin},pool,sessions,{resolveContinuation:(actor,path)=>resolveIdentityDestination(pool,databases,actor,path,'local')});
+ workerWork=runWorker({catalog:pool,databases,jobs,signal:workerAbort.signal,pollMs:10});
  const recovery=createRecovery({pool,provider:localRecoveryProvider({issuer,clientId:'assetflow-recovery',clientSecret:env.OIDC_RECOVERY_CLIENT_SECRET}),providerType:'local',origin});
- app=createApp({pool,databases,sessions,identity,origin,recovery});
+ app=createApp({pool,databases,sessions,identity,origin,recovery,provisioningJobs:jobs});
  server=https.createServer({cert:await readFile(env.TEST_TLS_CERT),key:await readFile(env.TEST_TLS_KEY)},app);await new Promise(resolve=>server.listen(3443,'0.0.0.0',resolve));
  async function newUser(approved,email){
   const username='smoke-'+randomUUID(),password=randomBytes(24).toString('base64url');
@@ -47,11 +50,11 @@ try {
  assert.equal((await pool.query('SELECT count(*)::int AS n FROM instances')).rows[0].n,0);
  const approved=await newUser(true),signedIn=await login(approved);assert.equal(signedIn.location,'/');
  const session=await(await signedIn.request(origin+'/api/v1/session')).json();assert.ok(session.csrfToken);
- const result=await signedIn.request(origin+'/api/v1/instances',{method:'POST',headers:{origin,'Content-Type':'application/json','X-CSRF-Token':session.csrfToken},body:JSON.stringify({companyName:'Offline local smoke Company',operationId:randomUUID()})});assert.equal(result.status,202);await app.locals.drain();
+ const result=await signedIn.request(origin+'/api/v1/instances',{method:'POST',headers:{origin,'Content-Type':'application/json','X-CSRF-Token':session.csrfToken},body:JSON.stringify({companyName:'Offline local smoke Company',operationId:randomUUID()})});assert.equal(result.status,202);await jobs.awaitIdle();
  const workspace=await(await signedIn.request(origin+'/api/v1/workspace')).json();assert.equal(workspace.companyName,'Offline local smoke Company');assert.equal(workspace.empty,true);
  const first=(await pool.query('SELECT id,database_name FROM instances')).rows[0];
  // Recreate request/session modules to check a durable sign-in and independent provider login.
- app=createApp({pool,databases,sessions:new Sessions(pool),identity,origin,recovery});
+ app=createApp({pool,databases,sessions:new Sessions(pool),identity,origin,recovery,provisioningJobs:jobs});
  const again=await login(approved);assert.equal(again.location,'/workspace/overview');assert.equal((await(await again.request(origin+'/api/v1/workspace')).json()).companyName,workspace.companyName);
  const final=(await pool.query('SELECT id,database_name FROM instances')).rows[0];assert.deepEqual(final,first);
  const issued=await issueRecoveryProof({pool,databases,issuer,subject:users.at(-1)}),newPassword=randomBytes(24).toString('base64url');
@@ -70,7 +73,7 @@ try {
  assert.equal((await invited.request(origin+'/api/v1/workspace')).status,401);assert.equal((await invitedAgain.request(origin+'/api/v1/workspace')).status,401);
  console.log('PASS: actual Keycloak approval, signed OIDC signup, repeat sign-in, offline recovery, verified invitation acceptance, and deactivation session revocation.');
 }finally{
- if(app)await app.locals.drain();if(server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
+ workerAbort.abort();if(workerWork)await workerWork;if(server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
  for(const id of users)await installer.request('/users/'+id,'DELETE');
  const rows=(await pool.query('SELECT database_name,runtime_role FROM instances')).rows;await databases.close();await pool.end();
  for(const row of rows){assert.match(row.database_name,/^af_[a-f0-9]{32}$/);assert.match(row.runtime_role,/^af_[a-f0-9]{32}_run$/);await admin.query(`DROP DATABASE "${row.database_name}" WITH(FORCE)`);await admin.query(`DROP ROLE "${row.runtime_role}"`);}

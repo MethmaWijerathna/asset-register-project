@@ -10,19 +10,25 @@ export function validateCompany(name) {
  return normalized;
 }
 export class Provisioning {
- constructor(catalog, databases) { this.catalog=catalog; this.databases=databases; }
+ constructor(catalog, databases, jobs=null) { this.catalog=catalog; this.databases=databases;this.jobs=jobs; }
   async create(identity, companyName, operationId,invalidRequest=false) {
+  let client;
   try {
   if(invalidRequest)throw new ApiError('INVALID_FIELDS',400);
   companyName=validateCompany(companyName);
   if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(operationId||'')) throw new ApiError('INVALID_OPERATION');
+  const db=this.jobs?(client=await this.catalog.connect()):this.catalog;
+  if(client)await client.query('BEGIN');
   const id=randomUUID(), locator='af_'+id.replaceAll('-','');
-  await this.catalog.query("INSERT INTO instances(id,company_name,database_name,runtime_role,runtime_password,operation_id,issuer,subject,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending') ON CONFLICT DO NOTHING",[id,companyName,locator,locator+'_run',randomBytes(32).toString('hex'),operationId,identity.issuer,identity.subject]);
-  await this.catalog.query("INSERT INTO identity_bindings(issuer,subject,instance_id,state) SELECT issuer,subject,id,'active' FROM instances WHERE issuer=$1 AND subject=$2 ON CONFLICT (issuer,subject) DO NOTHING",[identity.issuer,identity.subject]);
-  const row=await binding(this.catalog,identity);
+  await db.query("INSERT INTO instances(id,company_name,database_name,runtime_role,runtime_password,operation_id,issuer,subject,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'pending') ON CONFLICT DO NOTHING",[id,companyName,locator,locator+'_run',randomBytes(32).toString('hex'),operationId,identity.issuer,identity.subject]);
+  await db.query("INSERT INTO identity_bindings(issuer,subject,instance_id,state) SELECT issuer,subject,id,'active' FROM instances WHERE issuer=$1 AND subject=$2 ON CONFLICT (issuer,subject) DO NOTHING",[identity.issuer,identity.subject]);
+  const row=await binding(db,identity);
   if(!row||row.operation_id!==operationId) throw new ApiError('INSTANCE_BOUND',403);
+  if(this.jobs)await this.jobs.enqueue(row.id,db);
+  if(client)await client.query('COMMIT');
   return publicInstance(row);
-  }catch(error){try{const own=await binding(this.catalog,identity);await bestEffortAudit(this.catalog,identity,own?.id,'company.create',error instanceof ApiError?'denied':'failed',{reason:error.code||'SERVICE_UNAVAILABLE',entityName:own?.company_name});}catch{}throw error;}
+  }catch(error){if(client)try{await client.query('ROLLBACK');}catch{}try{const own=await binding(this.catalog,identity);await bestEffortAudit(this.catalog,identity,own?.id,'company.create',error instanceof ApiError?'denied':'failed',{reason:error.code||'SERVICE_UNAVAILABLE',entityName:own?.company_name});}catch{}throw error;}
+  finally {client?.release();}
  }
  async resume(identity, operationId) {
   const client=await this.catalog.connect();

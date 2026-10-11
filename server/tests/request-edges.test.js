@@ -13,7 +13,7 @@ async function serve(app,run) {
  finally { await new Promise(resolve=>server.close(resolve)); }
 }
 
-function harness({callbackError,actor={issuer:'issuer',subject:'member'},memberId='22222222-2222-4222-8222-222222222222',memberRole='employee',recovery,enforceCsrf=false,adminQuery}={}) {
+function harness({callbackError,actor={issuer:'issuer',subject:'member'},memberId='22222222-2222-4222-8222-222222222222',memberRole='employee',recovery,enforceCsrf=false,adminQuery,readiness}={}) {
  const statements=[],companyStatements=[];
  const instance={id:'11111111-1111-4111-8111-111111111111',company_name:'Example Company',state:'active'};
  const pool={query:async(sql,params)=>{statements.push({sql:String(sql),params});return String(sql).startsWith('SELECT * FROM instances')?{rows:[instance]}:{rows:[]};}};
@@ -21,8 +21,18 @@ function harness({callbackError,actor={issuer:'issuer',subject:'member'},memberI
  const sessions={get:async()=>{if(!signedIn)throw new ApiError('SIGN_IN_REQUIRED',401);return {...actor,verified_email:'member@example.test',csrf:'csrf'};},csrf(req){if(enforceCsrf&&(req.headers.origin!=='https://app.test'||req.headers['x-csrf-token']!=='csrf'))throw new ApiError('CSRF_REJECTED',403);},remove:async()=>{signedIn=false;}};
  const databases={migrate:async()=>{},withRuntime:async(_instance,run)=>run({query:async sql=>{sql=String(sql);companyStatements.push({scope:'runtime',sql});return sql.startsWith('SELECT id,role')?{rows:[{id:memberId,role:memberRole}]}:sql.startsWith('SELECT m.id,m.display_name')?{rows:[{id:memberId,display_name:'Admin',role:memberRole,role_names:[memberRole==='company_admin'?'Company admin':'Employee'],active:true,version:1}]}:{rows:[]};}}),withAdmin:async(_instance,run)=>run({query:async(sql,params)=>{companyStatements.push({scope:'admin',sql:String(sql),params});return adminQuery?adminQuery(sql,params):{rows:[]};}}),close:async()=>{}};
  const identity={start:async()=>{},callback:async()=>{throw callbackError||new Error('provider unavailable');}};
- return {app:createApp({pool,databases,identity,sessions,origin:'https://app.test',recovery}),statements,companyStatements};
+ return {app:createApp({pool,databases,identity,sessions,origin:'https://app.test',recovery,readiness}),statements,companyStatements};
 }
+
+test('API health HTTP boundaries keep liveness separate and return safe readiness status',async()=>{
+ let state={status:'ready'};const {app}=harness({readiness:{status:async()=>state}});
+ await serve(app,async origin=>{
+  let response=await fetch(origin+'/api/v1/health');assert.equal(response.status,200);assert.deepEqual(await response.json(),{status:'ok'});
+  response=await fetch(origin+'/api/v1/ready');assert.equal(response.status,200);assert.deepEqual(await response.json(),{status:'ready'});
+  state={status:'not-ready',stage:'company-migration',instanceId:'safe-id'};response=await fetch(origin+'/api/v1/ready');assert.equal(response.status,503);const body=await response.json();assert.deepEqual(body,state);assert.equal(JSON.stringify(body).includes('secret'),false);
+  response=await fetch(origin+'/api/v1/health');assert.equal(response.status,200);
+ });
+});
 
 test('malformed JSON has an honest stable mapping and callback infrastructure failures remain retryable',async()=>{
  const {app,statements}=harness();

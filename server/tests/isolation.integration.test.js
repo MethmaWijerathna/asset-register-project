@@ -18,6 +18,8 @@ import {oidcFixture} from './oidc-fixture.js';
 import {acceptInvitation,changeMemberAccess,deactivateMember,issueInvitation,prepareInvitation,replaceRoleGrants} from '../app/administration.js';
 import {readAuditLogs} from '../app/audit-log.js';
 import {audit} from '../platform/audit.js';
+import {ProvisioningJobs} from '../platform/jobs.js';
+import {runWorker} from '../worker/index.js';
 
 test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC',async t=>{
  assert.ok(process.env.TEST_DATABASE_URL,'Set TEST_DATABASE_URL to a disposable PostgreSQL cluster admin URL.');
@@ -27,9 +29,9 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
  const url=new URL(process.env.TEST_DATABASE_URL);url.pathname='/'+name;
  const pool=catalogPool(url.toString()),databases=new CompanyDatabases(process.env.TEST_DATABASE_URL);
  const tls={cert:await readFile(process.env.TEST_TLS_CERT),key:await readFile(process.env.TEST_TLS_KEY)};
- let fixture,server,app;
+ let fixture,server,app,workerWork;const workerAbort=new AbortController();
  try {
-  await migrateCatalog(pool);const provisioning=new Provisioning(pool,databases);
+  await migrateCatalog(pool);const provisioning=new Provisioning(pool,databases),jobs=new ProvisioningJobs(pool,{leaseSeconds:2,maxAttempts:2});
   const a={issuer:'local-unit',subject:'admin-a'},b={issuer:'local-unit',subject:'admin-b'},op=randomUUID();
   await t.test('concurrent signup and retries retain one database and admin',async()=>{
    await Promise.all(Array.from({length:8},()=>provisioning.create(a,'Company A',op)));
@@ -37,9 +39,17 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
    const row=await binding(pool,a);assert.equal(row.state,'active');
    assert.equal((await pool.query('SELECT count(*)::int AS n FROM instances')).rows[0].n,1);
    assert.equal((await pool.query('SELECT count(*)::int AS n FROM identity_bindings WHERE issuer=$1 AND subject=$2 AND state=\'active\'',[a.issuer,a.subject])).rows[0].n,1);
-   assert.deepEqual((await pool.query('SELECT version FROM schema_versions ORDER BY version')).rows.map(row=>row.version),[1,2,3,4,5]);
+   assert.deepEqual((await pool.query('SELECT version FROM schema_versions ORDER BY version')).rows.map(row=>row.version),[1,2,3,4,5,6]);
    await databases.withRuntime(row,async db=>assert.equal((await db.query('SELECT count(*)::int AS n FROM members')).rows[0].n,1));
    await assert.rejects(provisioning.create(a,'Another',randomUUID()),{code:'INSTANCE_BOUND'});
+  });
+  await t.test('only one lease wins and an expired lease is safely resumed to exhaustion',async()=>{
+   const instance=await binding(pool,a);await jobs.enqueue(instance.id);
+   const raced=await Promise.all(Array.from({length:8},()=>jobs.lease())),leased=raced.filter(Boolean);
+   assert.equal(leased.length,1);await pool.query("UPDATE provisioning_jobs SET leased_until=now()-interval '1 second' WHERE instance_id=$1",[instance.id]);
+   const resumed=await jobs.lease();assert.ok(resumed);assert.notEqual(resumed.lease_token,leased[0].lease_token);assert.equal(resumed.attempts,2);
+   assert.equal((await jobs.fail(resumed,'CONTROLLED_FAILURE')).state,'failed');assert.equal((await jobs.inspect(instance.id)).last_error_code,'CONTROLLED_FAILURE');
+   await pool.query('DELETE FROM provisioning_jobs WHERE instance_id=$1',[instance.id]);
   });
   await t.test('an active schema-v1 Company upgrades in place before workspace access',async()=>{
    const row=await binding(pool,a),companyUrl=new URL(process.env.TEST_DATABASE_URL);companyUrl.pathname='/'+row.database_name;
@@ -133,7 +143,7 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
   await t.test('catalog audit migration upgrades older rows without losing historical events',async()=>{
    const before=(await pool.query('SELECT count(*)::int AS n FROM audit')).rows[0].n;
    await pool.query('ALTER TABLE audit DROP COLUMN reason,DROP COLUMN presentation');await pool.query('DROP INDEX audit_instance_newest');await pool.query('DELETE FROM schema_versions WHERE version=5');
-   await migrateCatalog(pool);assert.deepEqual((await pool.query('SELECT version FROM schema_versions ORDER BY version')).rows.map(row=>row.version),[1,2,3,4,5]);assert.equal((await pool.query('SELECT count(*)::int AS n FROM audit')).rows[0].n,before);
+   await migrateCatalog(pool);assert.deepEqual((await pool.query('SELECT version FROM schema_versions ORDER BY version')).rows.map(row=>row.version),[1,2,3,4,5,6]);assert.equal((await pool.query('SELECT count(*)::int AS n FROM audit')).rows[0].n,before);
   });
   await t.test('Company credentials cannot connect to the other database or change membership',async()=>{
    const rowA=await binding(pool,a),rowB=await binding(pool,b);assert.notEqual(rowA.database_name,rowB.database_name);
@@ -159,12 +169,13 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
     assert.equal((await provisioning.resume(actor,operation)).state,'active');assert.equal((await binding(pool,actor)).database_name,before.database_name);
    }
   });
+  workerWork=runWorker({catalog:pool,databases,jobs,signal:workerAbort.signal,pollMs:10});
   fixture=await oidcFixture(tls);const sessions=new Sessions(pool);
   server=https.createServer(tls,(req,res)=>app(req,res));await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const origin='https://localhost:'+server.address().port;
   const identity=await createIdentity({issuer:fixture.issuer,clientId:'assetflow',clientSecret:'test-only-secret',origin},pool,sessions,{resolveContinuation:(actor,path)=>resolveSignInDestination(pool,databases,actor,path,'local')});
   let resetSubject;const recovery=createRecovery({pool,provider:{validate:async()=>{},reset:async subject=>{resetSubject=subject;}},providerType:'local',origin});
-  app=createApp({pool,databases,identity,sessions,origin,recovery});
+  app=createApp({pool,databases,identity,sessions,origin,recovery,provisioningJobs:jobs});
   const request=(path,options={})=>fetch(origin+path,{redirect:'manual',...options});
   const cookieOf=response=>response.headers.getSetCookie().filter(x=>!x.includes('Expires=Thu, 01 Jan 1970')).at(-1)?.split(';')[0];
   async function signIn(subject,claims={},badSignature=false,returnTo){const start=await request('/api/v1/identity/start'+(returnTo?'?returnTo='+encodeURIComponent(returnTo):''));const callback=fixture.authorize(start.headers.get('location'),subject,claims,badSignature);const response=await fetch(callback,{redirect:'manual',headers:{cookie:cookieOf(start)}});return {response,callback,attemptCookie:cookieOf(start),cookie:cookieOf(response)};}
@@ -195,25 +206,25 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
   });
   await t.test('session restores failed provisioning and the retry endpoint resumes the same allocation',async()=>{
    const login=await signIn('retry-admin'),cookie=login.cookie,sessionResponse=await request('/api/v1/session',{headers:{cookie}}),sessionBody=await sessionResponse.json(),operationId=randomUUID();
-   let releaseInitialization;const initializationGate=new Promise(resolve=>{releaseInitialization=resolve;}),originalInitialize=databases.initialize.bind(databases);let failOnce=true;
-   databases.initialize=async row=>{if(failOnce){failOnce=false;await initializationGate;throw new Error('controlled initialization failure');}return originalInitialize(row);};
+   let releaseInitialization;const initializationGate=new Promise(resolve=>{releaseInitialization=resolve;}),originalInitialize=databases.initialize.bind(databases);let failuresRemaining=2;
+   databases.initialize=async row=>{if(failuresRemaining>0){failuresRemaining--;await initializationGate;throw new Error('controlled initialization failure');}return originalInitialize(row);};
    const create=await request('/api/v1/instances',{method:'POST',headers:{cookie,origin,'X-CSRF-Token':sessionBody.csrfToken,'Content-Type':'application/json'},body:JSON.stringify({companyName:'Retry Company',operationId})});
    assert.equal(create.status,202);
    const pending=await(await request('/api/v1/session',{headers:{cookie}})).json();assert.equal(pending.instance.state,'pending');assert.equal(pending.instance.operationId,operationId);
-   releaseInitialization();await app.locals.drain();
+   releaseInitialization();await jobs.awaitIdle();
    const failed=await(await request('/api/v1/session',{headers:{cookie}})).json();assert.equal(failed.instance.state,'failed');assert.equal(failed.instance.operationId,operationId);
    assert.equal((await request('/api/v1/instance/retry',{method:'POST',headers:{cookie,origin,'X-CSRF-Token':sessionBody.csrfToken,'Content-Type':'application/json'},body:'null'})).status,400);
    assert.equal((await request('/api/v1/instance/retry',{method:'POST',headers:{cookie,origin,'X-CSRF-Token':sessionBody.csrfToken,'Content-Type':'application/json'},body:JSON.stringify({operationId:randomUUID()})})).status,403);
    databases.initialize=originalInitialize;
    const retry=await request('/api/v1/instance/retry',{method:'POST',headers:{cookie,origin,'X-CSRF-Token':sessionBody.csrfToken,'Content-Type':'application/json'},body:JSON.stringify({operationId})});assert.equal(retry.status,202);
-   await app.locals.drain();const active=await(await request('/api/v1/session',{headers:{cookie}})).json();assert.equal(active.instance.state,'active');assert.equal(active.instance.operationId,operationId);assert.equal(active.instance.committed,true);
+   await jobs.awaitIdle();const active=await(await request('/api/v1/session',{headers:{cookie}})).json();assert.equal(active.instance.state,'active');assert.equal(active.instance.operationId,operationId);assert.equal(active.instance.committed,true);
   });
   await t.test('CSRF, anonymous provision, active workspace, forged routing, and session expiry',async()=>{
    assert.equal((await request('/api/v1/instances',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).status,401);
    assert.equal((await request('/api/v1/instances',{method:'POST',headers:{cookie:authCookie,'Content-Type':'application/json'},body:'{}'})).status,403);
    assert.equal((await pool.query("SELECT count(*)::int AS n FROM audit WHERE action='csrf.rejected' AND subject='verified-admin'")).rows[0].n,1);
    const operationId=randomUUID(),response=await request('/api/v1/instances',{method:'POST',headers:{cookie:authCookie,origin,'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:JSON.stringify({companyName:'Verified Company',operationId})});assert.equal(response.status,202);
-   await app.locals.drain();const workspace=await request('/api/v1/workspace',{headers:{cookie:authCookie}}),workspaceBody=await workspace.json();
+   await jobs.awaitIdle();const workspace=await request('/api/v1/workspace',{headers:{cookie:authCookie}}),workspaceBody=await workspace.json();
    assert.equal(workspaceBody.companyName,'Verified Company');assert.equal(workspaceBody.role,'company_admin');assert.equal(workspaceBody.currentSection.path,'/workspace/overview');assert.deepEqual(workspaceBody.destinations.map(item=>item.path),['/workspace/overview','/workspace/my-requests','/workspace/administration','/workspace/audit-logs']);
    const resumed=await signIn('verified-admin',{},false,'/workspace/administration');assert.equal(resumed.response.headers.get('location'),'/workspace/administration');authCookie=resumed.cookie;
    assert.equal((await(await request('/api/v1/session',{headers:{cookie:authCookie}})).json()).setupDraftScope,setupDraftScope);
@@ -222,14 +233,14 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
    const repeated=await request('/api/v1/workspace?destination='+encodeURIComponent('/workspace/overview')+'&destination='+encodeURIComponent('/workspace/administration'),{headers:{cookie:authCookie}});assert.equal(repeated.status,400);assert.equal((await repeated.json()).code,'INVALID_CONTINUATION');
    const malformed=await request('/api/v1/instances',{method:'POST',headers:{cookie:authCookie,origin,'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:'{"companyName":'});const malformedBody=await malformed.json();assert.equal(malformed.status,400);assert.deepEqual({code:malformedBody.code,committed:malformedBody.committed,retryable:malformedBody.retryable},{code:'INVALID_JSON',committed:false,retryable:false});
    const hostedIdentity=await createIdentity({issuer:fixture.issuer,clientId:'assetflow',clientSecret:'test-only-secret',origin,providerType:'hosted'},pool,sessions,{resolveContinuation:(actor,path)=>resolveSignInDestination(pool,databases,actor,path,'hosted')});
-   app=createApp({pool,databases,identity:hostedIdentity,sessions,origin});
+   app=createApp({pool,databases,identity:hostedIdentity,sessions,origin,provisioningJobs:jobs});
    const hosted=await signIn('verified-admin',{roles:['provider-admin']},false,'/workspace/administration');assert.equal(hosted.response.headers.get('location'),'/workspace/administration');assert.ok(hosted.cookie);
-   app=createApp({pool,databases,identity,sessions,origin,recovery});
+   app=createApp({pool,databases,identity,sessions,origin,recovery,provisioningJobs:jobs});
    const restored=await(await request('/api/v1/session',{headers:{cookie:authCookie}})).json();assert.equal(restored.instance.state,'active');assert.equal(restored.instance.operationId,operationId);assert.equal(restored.instance.committed,true);
    let connections=0;const original=databases.withRuntime.bind(databases);databases.withRuntime=async(...args)=>{connections++;return original(...args);};
    const denied=await request('/api/v1/workspace?database_name=foreign',{headers:{cookie:authCookie}});assert.equal(denied.status,403);assert.equal(connections,0);assert.equal(JSON.stringify(await denied.json()).includes('foreign'),false);
    const denial=(await pool.query("SELECT * FROM audit WHERE action='routing.override'")).rows.at(-1);assert.equal(denial.subject,'verified-admin');assert.ok(denial.instance_id);
-   app=createApp({pool,databases,identity,sessions:new Sessions(pool),origin,recovery});assert.equal((await request('/api/v1/workspace',{headers:{cookie:authCookie}})).status,200);
+   app=createApp({pool,databases,identity,sessions:new Sessions(pool),origin,recovery,provisioningJobs:jobs});assert.equal((await request('/api/v1/workspace',{headers:{cookie:authCookie}})).status,200);
    const own=await binding(pool,{issuer:fixture.issuer,subject:'verified-admin'}),companyUrl=new URL(process.env.TEST_DATABASE_URL);companyUrl.pathname='/'+own.database_name;
    const companyAdmin=new pg.Pool({connectionString:companyUrl.toString()});
    try {
@@ -257,7 +268,7 @@ test('real PostgreSQL isolation, retries, durable sessions and signed local OIDC
    await pool.query("UPDATE sessions SET expires_at=now()-interval '1 second'");assert.equal((await request('/api/v1/workspace',{headers:{cookie:authCookie}})).status,401);
   });
  } finally {
-  if(app)await app.locals.drain();if(server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}if(fixture)await fixture.close();
+  workerAbort.abort();if(workerWork)await workerWork;if(server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}if(fixture)await fixture.close();
   const rows=(await pool.query('SELECT database_name,runtime_role FROM instances')).rows;
   await databases.close();await pool.end();
   for(const row of rows){assert.match(row.database_name,/^af_[a-f0-9]{32}$/);assert.match(row.runtime_role,/^af_[a-f0-9]{32}_run$/);await admin.query(`DROP DATABASE "${row.database_name}" WITH (FORCE)`);await admin.query(`DROP ROLE "${row.runtime_role}"`);}
