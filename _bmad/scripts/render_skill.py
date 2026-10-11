@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import sys
-import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -297,7 +297,13 @@ def _publish(destination: Path, outputs: dict[str, bytes], manifest: dict[str, A
     if destination.exists():
         _verify_existing(destination, manifest)
         return
-    staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=destination.parent))
+    # tempfile.mkdtemp() uses mode 0o700. On recent Python versions for Windows,
+    # that creates a restrictive ACL instead of inheriting the parent ACL. If the
+    # renderer runs under a sandbox identity, the published generation then becomes
+    # unreadable to later invocations. A UUID keeps the staging name collision-safe,
+    # while the ordinary mkdir mode preserves the platform's normal inheritance.
+    staging = destination.parent / f".staging-{uuid.uuid4().hex}"
+    staging.mkdir(mode=0o777)
     try:
         for name, content in outputs.items():
             path = staging / name
